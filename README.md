@@ -310,36 +310,43 @@ they end in `.md`, `.markdown`, `.txt`, `.pdf` or `.epub`.
 
 Every build also writes `WinMR.wlx64`, a 64-bit Lister plugin for Total
 Commander made from the same reader code, and `WinMR_wlx.zip`, the plugin
-packed with `pluginst.inf` for automatic installation. It shows one document
-per Lister window: there are no tabs, find bar, printing or external editing.
-It does show the same rendering, pictures, themes and contents sidebar.
+packed with `pluginst.inf`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.md` and
+`LICENSE-PDFio.txt` for automatic installation. It shows Markdown, EPUB and
+PDF files, one document per Lister window: there are no tabs, find bar,
+printing or external editing. It does show the same rendering, pictures,
+fonts, themes and contents sidebar. EPUB books list their table of contents,
+and PDFs list their bookmarks.
 
 To install it, open `WinMR_wlx.zip` in Total Commander (Enter or Ctrl+PgDn)
 and accept the install prompt, or open Configuration > Options > Plugins >
 Lister plugins (WLX), choose Add and pick `WinMR.wlx64`. Press F3 on a
-`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn` or `.mdwn` file. Other files are
-shown only with Lister's "Show as" choice for plugins. Replace a loaded plugin
-only while Total Commander is closed.
+`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`, `.mdwn`, `.epub` or `.pdf`
+file. Other files, such as `.txt`, are shown only with Lister's "Show as"
+choice for plugins. Replace a loaded plugin only while Total Commander is
+closed; an older version must be replaced to get EPUB and PDF support.
 
 | Keys | Action |
 | --- | --- |
 | Ctrl+B | Show or hide the contents |
 | Ctrl+T | Switch between Ayu Dark and Ayu Light |
-| Ctrl+Plus / Ctrl+Minus / Ctrl+0, Ctrl+wheel | Text size |
+| Ctrl+Plus / Ctrl+Minus / Ctrl+0, Ctrl+wheel | Text size, or PDF zoom (Ctrl+0 fits the width) |
 | F6 | Move focus between contents and document |
-| Alt+Left, mouse back button | Back, after following a Markdown link |
-| F7, F3 (Lister) | Find, find next |
+| Alt+Left, mouse back button | Back, after following a link or bookmark |
+| F7, F3 (Lister) | Find, find next (not for PDF) |
 
-The right-click menu has Copy, Select all, Back and the same settings. All
-other keys, such as Esc, N, P and the Lister menu keys, go to Lister.
-Clicking a link to another Markdown file opens it in the same window. Web and
-mail links open in the browser, and pictures and PDFs open in the default
-viewer. The
-document reloads when the file changes on disk.
+The right-click menu has Copy, Select all, Back and the same settings; for a
+PDF it has Zoom in, Zoom out and Fit width instead of Copy and Select all.
+PDF pages are pictures, so PDF text can't be searched or copied. All other
+keys, such as Esc, N, P and the Lister menu keys, go to Lister. Clicking a
+link to another Markdown, EPUB or PDF file opens it in the same window, and
+links inside a book jump to their target. Web and mail links open in the
+browser, and pictures open in the default viewer. The document reloads when
+the file changes on disk; a PDF keeps its page and zoom.
 
 The plugin keeps `TextScale`, `SidebarWidth`, `TocVisible` and `Theme`
 (`auto`, `dark` or `light`) in the `[WinMR]` section of Total Commander's
 `lsplugin.ini`. With `auto`, the theme follows Total Commander's dark mode.
+PDF zoom is kept only while the Lister window is open.
 
 ## License
 

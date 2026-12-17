@@ -65,8 +65,10 @@ target_include_directories(winmr_pdfio PUBLIC "${pdfio_SOURCE_DIR}")
 target_compile_definitions(winmr_pdfio PRIVATE _CRT_SECURE_NO_WARNINGS _open=winmr_pdfio_open)
 target_link_libraries(winmr_pdfio PUBLIC winmr_zlib advapi32)
 if(MSVC)
-  target_compile_options(winmr_zlib PRIVATE /w)
-  target_compile_options(winmr_pdfio PRIVATE /w /utf-8)
+  # /W0 rather than /w: the Visual Studio generator maps /W0 to the project's
+  # warning level, where /w would override its default /W1 (warning D9025).
+  target_compile_options(winmr_zlib PRIVATE /W0)
+  target_compile_options(winmr_pdfio PRIVATE /W0 /utf-8)
 endif()
 
 add_library(winmr_document STATIC src/document.cpp src/highlight.cpp src/emoji.cpp)
@@ -100,9 +102,10 @@ set_target_properties(WinMR PROPERTIES
 )
 target_compile_definitions(WinMR PRIVATE _WIN32_WINNT=0x0A00)
 
-# WinMR.wlx64, the Lister plugin, built next to WinMR.exe.
-add_library(WinMRLister SHARED src/lister.cpp src/lister.rc src/lister.def)
-target_link_libraries(WinMRLister PRIVATE winmr_reader comctl32 shell32 uxtheme)
+# WinMR.wlx64, the Lister plugin, built next to WinMR.exe. It shows Markdown,
+# EPUB and PDF like WinMR.exe, with the same page view for PDF.
+add_library(WinMRLister SHARED src/lister.cpp src/pdfview.cpp src/lister.rc src/lister.def)
+target_link_libraries(WinMRLister PRIVATE winmr_reader winmr_pdf winmr_epub comctl32 shell32 uxtheme)
 set_target_properties(WinMRLister PROPERTIES
   OUTPUT_NAME WinMR
   SUFFIX ".wlx64"
@@ -123,8 +126,12 @@ add_custom_command(TARGET WinMRLister POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:WinMRLister>" "${CMAKE_CURRENT_SOURCE_DIR}/src/pluginst.inf"
     "${WINMR_PACKAGE}"
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${WINMR_PACKAGE}/LICENSE.txt"
+  # PDFio and zlib are compiled into the plugin, so their notices go with it.
+  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${WINMR_PACKAGE}"
+  COMMAND ${CMAKE_COMMAND} -E copy "${pdfio_SOURCE_DIR}/LICENSE" "${WINMR_PACKAGE}/LICENSE-PDFio.txt"
+  COMMAND ${CMAKE_COMMAND} -E rm -f "${WINMR_OUTPUT}/WinMR_wlx.zip"
   COMMAND ${CMAKE_COMMAND} -E tar cf "${WINMR_OUTPUT}/WinMR_wlx.zip" --format=zip
-    WinMR.wlx64 pluginst.inf LICENSE.txt
+    WinMR.wlx64 pluginst.inf LICENSE.txt THIRD_PARTY_NOTICES.md LICENSE-PDFio.txt
   WORKING_DIRECTORY "${WINMR_PACKAGE}"
   VERBATIM
 )

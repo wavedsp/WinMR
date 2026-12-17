@@ -5,9 +5,11 @@
  *  FILE:      lister.cpp
  *
  *  PURPOSE:   WinMR.wlx64, the WinMR reader inside Total Commander's
- *             Lister (F3 / Ctrl+Q): the same Markdown rendering, themes,
- *             pictures, links and collapsible contents sidebar as
- *             WinMR.exe, one document per Lister window instead of tabs.
+ *             Lister (F3 / Ctrl+Q): the same Markdown, EPUB and PDF
+ *             views, themes, pictures, links and collapsible contents
+ *             sidebar as WinMR.exe, one document per Lister window instead
+ *             of tabs. A PDF shows in WinMR's page view (pdfview.h) in
+ *             place of the RichEdit reader, its bookmarks in the sidebar.
  *
  *             Lister subclasses the window ListLoad returns to catch its
  *             own keys (Esc, N, P, 1-7 ...), so the reader and the sidebar
@@ -22,6 +24,8 @@
  ************************************************************************/
 
 #include "document.h"
+#include "epub.h"
+#include "pdfview.h"
 #include "pictures.h"
 #include "reader.h"
 
@@ -68,11 +72,13 @@ constexpr int LISTPLUGIN_ERROR = 1;
 // ===================== Plugin constants =======================
 
 constexpr wchar_t ClassName[] = L"WinMR.Lister";
+constexpr wchar_t PdfClassName[] = L"WinMR.PdfView";   // registered by PdfView::Create
 constexpr wchar_t Section[] = L"WinMR";
 constexpr char DetectString[] =
-  R"(EXT="MD" | EXT="MARKDOWN" | EXT="MDOWN" | EXT="MKD" | EXT="MKDN" | EXT="MDWN")";
+  R"(EXT="MD" | EXT="MARKDOWN" | EXT="MDOWN" | EXT="MKD" | EXT="MKDN" | EXT="MDWN" | EXT="PDF" | EXT="EPUB")";
 
 constexpr UINT ScrollMessage = WM_APP + 1;   // sync the sidebar and Lister's percent after a scroll
+constexpr UINT PdfMessage = WM_APP + 2;      // the PDF view's page, zoom or load state changed
 constexpr UINT ReflowTimer = 1;              // re-lay tables out once a resize settles
 constexpr UINT RefreshTimer = 2;             // reload when the file changes on disk
 constexpr UINT ScaleTimer = 3;               // apply the text size once the wheel rests
@@ -122,15 +128,25 @@ std::wstring Widen(const char* text) {
   return wide;
 }
 
-bool MarkdownExtension(const std::filesystem::path& path) {
+// The files of DetectString, for Lister's N / P, which skips the detect string.
+bool KnownExtension(const std::filesystem::path& path) {
   auto extension = path.extension().wstring();
   std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t ch) {
     return static_cast<wchar_t>(towlower(ch));
   });
-  for (const auto* known : {L".md", L".markdown", L".mdown", L".mkd", L".mkdn", L".mdwn"}) {
+  for (const auto* known : {L".md", L".markdown", L".mdown", L".mkd", L".mkdn", L".mdwn", L".pdf", L".epub"}) {
     if (extension == known) return true;
   }
   return false;
+}
+
+// "prefix" followed by a number, as a book writes its links and pictures.
+bool Numbered(const std::wstring& text, std::wstring_view prefix, size_t& index) {
+  if (!text.starts_with(prefix) || text.size() == prefix.size() || text.size() > prefix.size() + 9) return false;
+  if (!std::all_of(text.begin() + static_cast<std::ptrdiff_t>(prefix.size()), text.end(),
+    [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; })) return false;
+  index = std::stoul(text.substr(prefix.size()));
+  return true;
 }
 
 COLORREF Mix(COLORREF base, COLORREF over, int amount) {
@@ -160,7 +176,8 @@ public:
 
   std::filesystem::path path;
   std::string source;              // kept so a width or size change re-renders without re-reading
-  winmr::Document document;
+  std::shared_ptr<const winmr::epub::Book> book;   // the EPUB shown, its Markdown moved to `source`
+  winmr::Document document;        // for a PDF, only the bookmarks as headings (position = page)
   winmr::Encoding encoding = winmr::Encoding::Unknown;
   std::filesystem::file_time_type modified{};
   uintmax_t size = 0;
@@ -168,8 +185,14 @@ public:
   int renderWidth = 0;
   int renderScale = 0;
 
-  // Documents left by following a link, with the character that was at the
-  // top of the reader, for Back (Alt+Left).
+  winmr::PdfView pdfView;
+  HWND pdfWindow = nullptr;        // shown instead of the reader while a PDF is open
+  bool pdf = false;
+  int pdfZoom = 0;                 // percent, 0 = fit width; kept across files in this window
+  uint64_t pdfDocument = 0;        // the load whose bookmarks are in the sidebar
+
+  // Documents left by following a link, with the character (or, for a PDF,
+  // the page) that was at the top, for Back (Alt+Left).
   std::vector<std::pair<std::filesystem::path, long>> history;
 
   std::vector<HTREEITEM> treeItems;
@@ -232,6 +255,8 @@ public:
       WS_CHILD | WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_INFOTIP,
       0, 0, 0, 0, window, reinterpret_cast<HMENU>(2), Module(), nullptr);
     if (!reader || !tree) return false;
+    pdfWindow = pdfView.Create(window, 3, PdfMessage);
+    if (!pdfWindow) return false;
     SendMessageW(tree, CCM_SETUNICODEFORMAT, TRUE, 0);
     SendMessageW(reader, EM_EXLIMITTEXT, 0, 128 * 1024 * 1024);
     SendMessageW(reader, EM_SETUNDOLIMIT, 0, 0);
@@ -239,6 +264,7 @@ public:
     SendMessageW(reader, EM_SETEVENTMASK, 0, ENM_LINK | ENM_SCROLL);
     SetWindowSubclass(reader, ChildProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(tree, ChildProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
+    SetWindowSubclass(pdfWindow, ChildProcedure, 3, reinterpret_cast<DWORD_PTR>(this));
     ChooseTheme();
     ApplyTheme();
     CreateTocFont();
@@ -261,6 +287,7 @@ public:
     TreeView_SetTextColor(tree, colors->foreground);
     TreeView_SetLineColor(tree, colors->muted);
     SendMessageW(reader, EM_SETBKGNDCOLOR, 0, colors->background);
+    pdfView.SetColors(colors->background, Mix(colors->background, colors->foreground, 25), colors->foreground);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
   }
 
@@ -289,6 +316,10 @@ public:
     MoveWindow(tree, 0, Px(8), actualSidebar, std::max(0, static_cast<int>(rect.bottom) - Px(8)), TRUE);
     const int left = actualSidebar ? actualSidebar + Px(SplitterWidth) : 0;
     const int padding = Px(12);
+    // The reader keeps its place while a PDF shows, so its width stays known.
+    ShowWindow(reader, pdf ? SW_HIDE : SW_SHOW);
+    ShowWindow(pdfWindow, pdf ? SW_SHOW : SW_HIDE);
+    MoveWindow(pdfWindow, left, 0, std::max(0, static_cast<int>(rect.right) - left), rect.bottom, TRUE);
     MoveWindow(reader, left, padding, std::max(0, static_cast<int>(rect.right) - left),
       std::max(0, static_cast<int>(rect.bottom) - 2 * padding), TRUE);
     RECT text{};
@@ -357,13 +388,15 @@ public:
   // `top` is the character to bring back to the top of the reader. The
   // sidebar shows only when there are headings, so the first layout can
   // narrow the reader; tables are then laid out again for the new width.
+  // A PDF is laid out by its page view, so there is nothing to do.
   bool Render(long top) {
-    const auto folder = path.parent_path();
+    if (pdf) return true;
     SendMessageW(reader, WM_SETREDRAW, FALSE, 0);
     for (int pass = 0; pass < 2; ++pass) {
       try {
-        auto rendered = winmr::RenderMarkdown(source, TextWidthTwips(), colors->theme, textScale,
-          [this, folder](const std::wstring& target) { return pictures.Find(folder, target); });
+        auto rendered = winmr::RenderMarkdown(source, TextWidthTwips(), colors->theme, textScale, Pictures(),
+          book ? &book->fonts : nullptr);
+        if (book) ApplyContents(rendered, *book);
         winmr::ShowDocument(reader, rendered);
         document = std::move(rendered);
       } catch (const std::exception&) {
@@ -386,27 +419,136 @@ public:
     return true;
   }
 
-  // Reads and shows `file`. When it cannot be read, the document on screen
-  // is kept. `keepPlace` holds the reading position, for a reload.
+  // Inline pictures: a book's from inside it ("epub-picture:N"), named in
+  // the cache by file and version; otherwise files beside the document.
+  winmr::PictureSource Pictures() {
+    if (book) {
+      const auto key = path.wstring() + L"|" + std::to_wstring(modified.time_since_epoch().count()) + L"|" +
+        std::to_wstring(size);
+      return [this, shown = book, key](const std::wstring& target) -> const winmr::Picture* {
+        size_t index = 0;
+        if (!Numbered(target, winmr::epub::PicturePrefix, index) || index >= shown->pictures.size()) return nullptr;
+        return pictures.FindData(key + L"|" + std::to_wstring(index), [&] { return shown->Picture(index); });
+      };
+    }
+    return [this, folder = path.parent_path()](const std::wstring& target) { return pictures.Find(folder, target); };
+  }
+
+  // The reader position RichEdit is expected to give Markdown byte `offset`:
+  // the start of the first run of text at or after it.
+  static long ReaderPosition(const winmr::Document& shown, size_t offset) {
+    const auto mark = std::lower_bound(shown.sources.begin(), shown.sources.end(), offset,
+      [](const winmr::SourceMark& candidate, size_t wanted) { return candidate.offset < wanted; });
+    return mark == shown.sources.end() ? static_cast<long>(shown.text.size()) : mark->position;
+  }
+
+  // A book with a table of contents lists it in the sidebar instead of the
+  // headings of its text, as WinMR.exe does.
+  static void ApplyContents(winmr::Document& shown, const winmr::epub::Book& read) {
+    if (read.contents.empty()) return;
+    std::vector<winmr::Heading> headings;
+    for (const auto& entry : read.contents) {
+      winmr::Heading heading;
+      heading.title = entry.title;
+      heading.level = entry.level;
+      heading.position = heading.sourcePosition = ReaderPosition(shown, entry.offset);
+      headings.push_back(std::move(heading));
+    }
+    shown.headings = std::move(headings);
+  }
+
+  // Follows a link within a book ("#epub-N") to where its target is shown.
+  void JumpToAnchor(const std::wstring& slug) {
+    size_t index = 0;
+    if (!book || !Numbered(slug, winmr::epub::LinkPrefix, index) || index >= book->anchors.size() ||
+      book->anchors[index] == std::string::npos) return;
+    const long predicted = ReaderPosition(document, book->anchors[index]);
+    // RichEdit's actual layout drifts from the prediction; the nearest entry
+    // of the contents at or before it shows by how much.
+    long drift = 0;
+    for (const auto& heading : document.headings) {
+      if (heading.sourcePosition <= predicted) drift = heading.position - heading.sourcePosition;
+    }
+    GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+    const auto count = static_cast<long>(SendMessageW(reader, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&length), 0));
+    const long position = std::clamp(predicted + drift, 0L, count);
+    SetFocus(reader);
+    CHARRANGE range{position, position};
+    SendMessageW(reader, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+    ScrollTo(position, Px(24));
+  }
+
+  // The control that shows the document: the reader or the PDF page view.
+  HWND Content() const { return pdf ? pdfWindow : reader; }
+
+  // Where the document is, for Back: the top character, or a PDF's page.
+  long Place() const { return pdf ? pdfView.Position().page : TopCharacter(); }
+
+  // Reads and shows `file`: Markdown or text, an EPUB book or a PDF. When
+  // it cannot be read, the document on screen is kept. `keepPlace` holds
+  // the reading position, for a reload. A PDF is read on the page view's
+  // worker thread; if that fails the view says why.
   bool Open(const std::filesystem::path& file, bool keepPlace = false) {
     try {
       const bool same = file == path;
       const auto stamp = std::filesystem::last_write_time(file);
       const auto bytes = std::filesystem::file_size(file);
+      const HWND focus = GetFocus();
+      const bool focused = focus == reader || focus == pdfWindow || focus == window;
+      if (winmr::pdf::IsPdfFile(file)) {
+        const bool reload = keepPlace && pdf && same;
+        pdfView.Open(file, {}, pdfZoom, reload);
+        if (!reload) {
+          // The bookmarks come with the load (PdfChanged).
+          document = {};
+          pdfDocument = 0;
+        }
+        pdf = true;
+        book.reset();
+        source.clear();
+        path = file;
+        modified = stamp;
+        size = bytes;
+        jumped = {};
+        lastPercent = -1;
+        RebuildTree();
+        Layout();
+        if (focused) SetFocus(pdfWindow);
+        PdfChanged();
+        return true;
+      }
+      std::string text;
+      std::shared_ptr<const winmr::epub::Book> newBook;
       auto newEncoding = same ? encoding : winmr::Encoding::Unknown;
-      auto text = winmr::ReadMarkdown(file, newEncoding);
-      if (winmr::IsPlainText(file)) text = winmr::AddChapterHeadings(std::move(text));
-      const long top = keepPlace ? TopCharacter() : 0;
+      if (winmr::epub::IsEpubFile(file)) {
+        auto read = std::make_shared<winmr::epub::Book>(winmr::epub::Read(file));
+        text = std::move(read->markdown);
+        read->markdown.clear();
+        newBook = std::move(read);
+      } else {
+        text = winmr::ReadMarkdown(file, newEncoding);
+        if (winmr::IsPlainText(file)) text = winmr::AddChapterHeadings(std::move(text));
+      }
+      const long top = keepPlace && !pdf ? TopCharacter() : 0;
+      if (pdf) {
+        pdf = false;
+        pdfView.Close();
+        document = {};
+      }
       path = file;
       source = std::move(text);
+      book = std::move(newBook);
       encoding = newEncoding;
       modified = stamp;
       size = bytes;
+      lastPercent = -1;
       if (!keepPlace) {
         POINT origin{};
         SendMessageW(reader, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&origin));
       }
-      return Render(top);
+      const bool shown = Render(top);
+      if (focused) SetFocus(reader);
+      return shown;
     } catch (const std::exception&) {
       return false;
     }
@@ -420,6 +562,53 @@ public:
     if (error) return;
     const auto bytes = std::filesystem::file_size(path, error);
     if (!error && (stamp != modified || bytes != size)) Open(path, true);
+  }
+
+  // ===================== PDF =======================
+
+  // The page view's page, zoom or load state changed: take the bookmarks of
+  // a newly loaded document, follow the page in the sidebar and tell Lister.
+  void PdfChanged() {
+    if (!pdf) return;
+    const auto& state = pdfView.State();
+    if (state.phase == winmr::PdfState::Phase::Ready && state.document != pdfDocument) {
+      pdfDocument = state.document;
+      std::vector<winmr::Heading> headings;
+      for (const auto& item : pdfView.Outline()) {
+        winmr::Heading heading;
+        heading.title = winmr::FromUtf8(item.title);
+        heading.level = item.level;
+        heading.position = item.page;
+        headings.push_back(std::move(heading));
+      }
+      document.headings = std::move(headings);
+      jumped = {};
+      RebuildTree();
+      Layout();
+    }
+    FollowScroll();
+    ReportPercent();
+  }
+
+  // Percent from MinZoom to MaxZoom in steps of ScaleStep, or 0 for fit width.
+  void SetPdfZoom(int percent) {
+    if (percent) {
+      percent = (percent + ScaleStep / 2) / ScaleStep * ScaleStep;
+      percent = std::clamp(percent, winmr::PdfView::MinZoom, winmr::PdfView::MaxZoom);
+    }
+    pdfZoom = percent;
+    pdfView.SetZoom(percent);
+  }
+
+  // Ctrl+Plus / Ctrl+Minus / Ctrl+0: text size, or a PDF's zoom.
+  void Larger(int steps = 1) {
+    if (pdf) SetPdfZoom(pdfView.State().zoom + steps * ScaleStep);
+    else SetTextScale(textScale + steps * ScaleStep);
+  }
+
+  void NormalSize() {
+    if (pdf) SetPdfZoom(0);
+    else SetTextScale(100);
   }
 
   // ===================== Contents sidebar =======================
@@ -455,7 +644,10 @@ public:
       treeItems.push_back(item);
       parents.emplace_back(heading.level, item);
     }
-    for (const auto item : treeItems) TreeView_Expand(tree, item, TVE_EXPAND);
+    // A book's or a PDF's contents start folded to the top level, as in WinMR.exe.
+    if (!pdf && !book) {
+      for (const auto item : treeItems) TreeView_Expand(tree, item, TVE_EXPAND);
+    }
     SendMessageW(tree, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(tree, nullptr, TRUE);
     rebuildingTree = false;
@@ -477,6 +669,16 @@ public:
 
   void JumpToHeading(size_t index) {
     if (index >= document.headings.size()) return;
+    if (pdf) {
+      // A bookmark whose page is beyond the last one has nowhere to go.
+      const long page = document.headings[index].position;
+      if (page < 0) return;
+      SetFocus(pdfWindow);
+      pdfView.GoToPage(static_cast<int>(page));
+      jumped = {index, pdfView.ScrollOffset()};
+      FollowScroll();
+      return;
+    }
     SetFocus(reader);
     const long position = document.headings[index].position;
     CHARRANGE range{position, position};
@@ -494,10 +696,20 @@ public:
   void FollowScroll() {
     if (document.headings.empty() || treeItems.empty()) return;
     POINT scroll{};
-    SendMessageW(reader, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    if (pdf) scroll.y = pdfView.ScrollOffset();
+    else SendMessageW(reader, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
     size_t current = 0;
     if (jumped.scroll == scroll.y && jumped.heading < document.headings.size()) current = jumped.heading;
-    else {
+    else if (pdf) {
+      jumped = {};
+      // The last bookmark on or before the page in the middle of the view;
+      // an outline need not be in page order, so every entry is looked at.
+      const long page = pdfView.State().page - 1;
+      for (size_t i = 0; i < document.headings.size(); ++i) {
+        const long target = document.headings[i].position;
+        if (target >= 0 && target <= page) current = i;
+      }
+    } else {
       jumped = {};
       const int line = Px(24) + Px(4);
       for (size_t i = 0; i < document.headings.size(); ++i) {
@@ -520,7 +732,7 @@ public:
   void ToggleContents() {
     tocVisible = !tocVisible;
     WriteSetting(L"TocVisible", tocVisible ? L"1" : L"0");
-    if (!tocVisible && GetFocus() == tree) SetFocus(reader);
+    if (!tocVisible && GetFocus() == tree) SetFocus(Content());
     Layout();
     SetTimer(window, ReflowTimer, 200, nullptr);
   }
@@ -541,12 +753,21 @@ public:
     return std::max(0L, scroll.y + end.y - text.bottom + Px(20));
   }
 
-  // Lister shows how far through the file the reader is.
+  // Lister shows how far through the file the reader is; for a PDF, by page.
   void ReportPercent() {
-    POINT scroll{};
-    SendMessageW(reader, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
-    const LONG range = ScrollRange();
-    const int percent = range > 0 ? std::clamp(MulDiv(scroll.y, 100, range), 0, 100) : 100;
+    int percent = 100;
+    if (pdf) {
+      const auto& state = pdfView.State();
+      if (state.pages <= 0) return;
+      const auto place = pdfView.Position();
+      percent = state.page >= state.pages ? 100
+        : std::clamp(static_cast<int>((place.page + place.fraction) * 100 / state.pages), 0, 100);
+    } else {
+      POINT scroll{};
+      SendMessageW(reader, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+      const LONG range = ScrollRange();
+      if (range > 0) percent = std::clamp(MulDiv(scroll.y, 100, range), 0, 100);
+    }
     if (percent == lastPercent) return;
     lastPercent = percent;
     PostMessageW(lister, WM_COMMAND, MAKEWPARAM(static_cast<WORD>(percent), itm_percent),
@@ -554,7 +775,13 @@ public:
   }
 
   void SetPercent(int percent) {
-    POINT scroll{0, MulDiv(ScrollRange(), std::clamp(percent, 0, 100), 100)};
+    percent = std::clamp(percent, 0, 100);
+    if (pdf) {
+      const int pages = pdfView.State().pages;
+      if (pages > 0) pdfView.GoToPage(std::min(pages - 1, MulDiv(pages, percent, 100)));
+      return;
+    }
+    POINT scroll{0, MulDiv(ScrollRange(), percent, 100)};
     SendMessageW(reader, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
     PostMessageW(window, ScrollMessage, 0, 0);
   }
@@ -577,7 +804,7 @@ public:
     const int notches = wheelRemainder / WHEEL_DELTA;
     if (!notches) return;
     wheelRemainder -= notches * WHEEL_DELTA;
-    SetTextScale(textScale + notches * ScaleStep);
+    Larger(notches);
   }
 
   void ToggleTheme() {
@@ -602,16 +829,21 @@ public:
     if (history.empty()) return;
     const auto [previous, top] = history.back();
     history.pop_back();
-    if (Open(previous)) ScrollTo(top);
+    if (!Open(previous)) return;
+    if (pdf) pdfView.GoToPage(static_cast<int>(top));
+    else ScrollTo(top);
   }
 
-  // Links are checked by winmr::ResolveLink. A Markdown link replaces the
-  // document in this window; Alt+Left comes back. The plugin shows Markdown
-  // only, so a PDF opens in the default viewer like a picture.
+  // Links are checked by winmr::ResolveLink. A link to Markdown, a PDF or a
+  // book replaces the document in this window; Alt+Left comes back.
   void OpenLink(const std::wstring& target) {
     const auto link = winmr::ResolveLink(path, target);
     switch (link.kind) {
       case winmr::LinkAction::Kind::Anchor:
+        if (book) {
+          JumpToAnchor(link.slug);
+          return;
+        }
         for (size_t i = 0; i < document.headings.size(); ++i) {
           if (document.headings[i].slug == link.slug) {
             JumpToHeading(i);
@@ -622,18 +854,18 @@ public:
       case winmr::LinkAction::Kind::Web:
         ShellExecuteW(window, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
-      case winmr::LinkAction::Kind::Markdown: {
-        history.emplace_back(path, TopCharacter());
+      case winmr::LinkAction::Kind::Markdown:
+      case winmr::LinkAction::Kind::Pdf:
+      case winmr::LinkAction::Kind::Book: {
+        history.emplace_back(path, Place());
         if (!Open(link.path)) {
           history.pop_back();
           MessageBeep(MB_ICONWARNING);
           return;
         }
-        if (!link.fragment.empty()) OpenLink(link.fragment);
+        if (!link.fragment.empty() && !pdf) OpenLink(link.fragment);
         return;
       }
-      case winmr::LinkAction::Kind::Pdf:
-      case winmr::LinkAction::Kind::Book:
       case winmr::LinkAction::Kind::Picture:
         ShellExecuteW(window, L"open", link.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
@@ -642,8 +874,9 @@ public:
     }
   }
 
+  // A PDF is shown as pictures of its pages, so it has no text to find.
   int Search(const std::wstring& text, int parameters) {
-    if (text.empty()) return LISTPLUGIN_ERROR;
+    if (text.empty() || pdf) return LISTPLUGIN_ERROR;
     const bool backwards = parameters & lcs_backwards;
     CHARRANGE selection{};
     SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
@@ -662,40 +895,52 @@ public:
     return LISTPLUGIN_OK;
   }
 
+  // Copy and select all are for text; a PDF's pages are pictures.
+  void Copy() { if (!pdf) SendMessageW(reader, WM_COPY, 0, 0); }
+  void SelectAll() { if (!pdf) SendMessageW(reader, EM_SETSEL, 0, -1); }
+
   void Command(int command) {
     switch (command) {
-      case CopyCommand: SendMessageW(reader, WM_COPY, 0, 0); break;
-      case SelectAllCommand: SendMessageW(reader, EM_SETSEL, 0, -1); break;
+      case CopyCommand: Copy(); break;
+      case SelectAllCommand: SelectAll(); break;
       case BackCommand: Back(); break;
       case TocCommand: ToggleContents(); break;
       case ThemeCommand: ToggleTheme(); break;
-      case LargerCommand: SetTextScale(textScale + ScaleStep); break;
-      case SmallerCommand: SetTextScale(textScale - ScaleStep); break;
-      case ResetScaleCommand: SetTextScale(100); break;
+      case LargerCommand: Larger(); break;
+      case SmallerCommand: Larger(-1); break;
+      case ResetScaleCommand: NormalSize(); break;
     }
   }
 
   void ContextMenu(POINT point) {
     if (point.x == -1 && point.y == -1) {
       RECT rect{};
-      GetWindowRect(reader, &rect);
+      GetWindowRect(Content(), &rect);
       point = {rect.left + Px(20), rect.top + Px(20)};
     }
     CHARRANGE selection{};
     SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
     const HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | (selection.cpMin == selection.cpMax ? MF_GRAYED : 0), CopyCommand, L"&Copy\tCtrl+C");
-    AppendMenuW(menu, MF_STRING, SelectAllCommand, L"Select &all\tCtrl+A");
+    AppendMenuW(menu, MF_STRING | (pdf || selection.cpMin == selection.cpMax ? MF_GRAYED : 0), CopyCommand, L"&Copy\tCtrl+C");
+    AppendMenuW(menu, MF_STRING | (pdf ? MF_GRAYED : 0), SelectAllCommand, L"Select &all\tCtrl+A");
     AppendMenuW(menu, MF_STRING | (history.empty() ? MF_GRAYED : 0), BackCommand, L"&Back\tAlt+Left");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (tocVisible ? MF_CHECKED : 0) | (document.headings.empty() ? MF_GRAYED : 0),
       TocCommand, L"Show c&ontents\tCtrl+B");
     AppendMenuW(menu, MF_STRING | (colors->dark ? MF_CHECKED : 0), ThemeCommand, L"&Dark theme (Ayu Dark)\tCtrl+T");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (textScale >= winmr::MaxTextScale ? MF_GRAYED : 0), LargerCommand, L"&Larger text\tCtrl+Plus");
-    AppendMenuW(menu, MF_STRING | (textScale <= winmr::MinTextScale ? MF_GRAYED : 0), SmallerCommand, L"&Smaller text\tCtrl+Minus");
-    const auto reset = L"&Normal text size (now " + std::to_wstring(textScale) + L"%)\tCtrl+0";
-    AppendMenuW(menu, MF_STRING | (textScale == 100 ? MF_GRAYED : 0), ResetScaleCommand, reset.c_str());
+    if (pdf) {
+      const auto& state = pdfView.State();
+      AppendMenuW(menu, MF_STRING | (state.zoom >= winmr::PdfView::MaxZoom ? MF_GRAYED : 0), LargerCommand, L"Zoom &in\tCtrl+Plus");
+      AppendMenuW(menu, MF_STRING | (state.zoom <= winmr::PdfView::MinZoom ? MF_GRAYED : 0), SmallerCommand, L"Zoom &out\tCtrl+Minus");
+      const auto fit = L"&Fit width (now " + std::to_wstring(state.zoom) + L"%)\tCtrl+0";
+      AppendMenuW(menu, MF_STRING | (state.fitWidth ? MF_GRAYED : 0), ResetScaleCommand, fit.c_str());
+    } else {
+      AppendMenuW(menu, MF_STRING | (textScale >= winmr::MaxTextScale ? MF_GRAYED : 0), LargerCommand, L"&Larger text\tCtrl+Plus");
+      AppendMenuW(menu, MF_STRING | (textScale <= winmr::MinTextScale ? MF_GRAYED : 0), SmallerCommand, L"&Smaller text\tCtrl+Minus");
+      const auto reset = L"&Normal text size (now " + std::to_wstring(textScale) + L"%)\tCtrl+0";
+      AppendMenuW(menu, MF_STRING | (textScale == 100 ? MF_GRAYED : 0), ResetScaleCommand, reset.c_str());
+    }
     const int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
     DestroyMenu(menu);
     if (command) Command(command);
@@ -716,7 +961,7 @@ public:
     }
     if (!control) {
       if (key == VK_F6 && !shift && actualSidebar) {
-        SetFocus(GetFocus() == tree ? reader : tree);
+        SetFocus(GetFocus() == tree ? Content() : tree);
         return true;
       }
       return false;
@@ -725,9 +970,9 @@ public:
     switch (key) {
       case 'B': ToggleContents(); return true;
       case 'T': ToggleTheme(); return true;
-      case VK_OEM_PLUS: case VK_ADD: SetTextScale(textScale + ScaleStep); return true;
-      case VK_OEM_MINUS: case VK_SUBTRACT: SetTextScale(textScale - ScaleStep); return true;
-      case '0': case VK_NUMPAD0: SetTextScale(100); return true;
+      case VK_OEM_PLUS: case VK_ADD: Larger(); return true;
+      case VK_OEM_MINUS: case VK_SUBTRACT: Larger(-1); return true;
+      case '0': case VK_NUMPAD0: NormalSize(); return true;
     }
     return false;
   }
@@ -742,7 +987,8 @@ public:
         return true;
     }
     if (control == reader) return controlKey && (key == 'C' || key == 'A' || key == VK_INSERT);
-    return !controlKey && (key == VK_ADD || key == VK_SUBTRACT || key == VK_MULTIPLY);
+    if (control == tree) return !controlKey && (key == VK_ADD || key == VK_SUBTRACT || key == VK_MULTIPLY);
+    return false;
   }
 
   static LRESULT CALLBACK ChildProcedure(HWND control, UINT message, WPARAM wParam, LPARAM lParam,
@@ -832,7 +1078,7 @@ public:
         SetTimer(window, ReflowTimer, 200, nullptr);
         return 0;
       case WM_SETFOCUS:
-        SetFocus(reader);
+        SetFocus(Content());
         return 0;
       case WM_ERASEBKGND:
         return 1;
@@ -842,13 +1088,17 @@ public:
       case WM_TIMER:
         if (wParam == ReflowTimer) {
           KillTimer(window, ReflowTimer);
-          if (renderWidth != TextWidthTwips()) Render(TopCharacter());
+          if (!pdf && renderWidth != TextWidthTwips()) Render(TopCharacter());
           else UpdateTreeLabels();
         } else if (wParam == RefreshTimer) CheckFile();
         return 0;
       case ScrollMessage:
+        if (pdf) return 0;
         FollowScroll();
         ReportPercent();
+        return 0;
+      case PdfMessage:
+        PdfChanged();
         return 0;
       case WM_NOTIFY:
         Notify(reinterpret_cast<NMHDR*>(lParam));
@@ -926,6 +1176,7 @@ public:
       if (viewer) {
         RemoveWindowSubclass(viewer->reader, ChildProcedure, 1);
         RemoveWindowSubclass(viewer->tree, ChildProcedure, 2);
+        RemoveWindowSubclass(viewer->pdfWindow, ChildProcedure, 3);
       }
       SetWindowLongPtrW(handle, GWLP_USERDATA, 0);
       if (viewer && viewers) --viewers;
@@ -952,15 +1203,18 @@ bool Register() {
 }
 
 // A class a DLL registers outlives the DLL unless it is unregistered, so it
-// goes with the last plugin window.
+// goes with the last plugin window, with the PDF page view's.
 void Destroy(HWND window) {
   DestroyWindow(window);
-  if (!viewers) UnregisterClassW(ClassName, Module());
+  if (!viewers) {
+    UnregisterClassW(ClassName, Module());
+    UnregisterClassW(PdfClassName, Module());
+  }
 }
 
 HWND Load(HWND parent, const std::wstring& file, int flags) {
   const std::filesystem::path path(file);
-  if (!(flags & lcp_forceshow) && !MarkdownExtension(path)) return nullptr;
+  if (!(flags & lcp_forceshow) && !KnownExtension(path)) return nullptr;
   if (!Register()) return nullptr;
   auto owned = std::make_unique<Viewer>();
   owned->lister = parent;
@@ -979,7 +1233,7 @@ HWND Load(HWND parent, const std::wstring& file, int flags) {
     Destroy(window);
     return nullptr;
   }
-  SetFocus(viewer->reader);
+  SetFocus(viewer->Content());
   return window;
 }
 
@@ -1002,7 +1256,7 @@ int __stdcall ListLoadNextW(HWND, HWND pluginWin, WCHAR* fileToLoad, int showFla
   auto* viewer = Viewer::From(pluginWin);
   if (!viewer || !fileToLoad) return LISTPLUGIN_ERROR;
   const std::filesystem::path path(fileToLoad);
-  if (!(showFlags & lcp_forceshow) && !MarkdownExtension(path)) return LISTPLUGIN_ERROR;
+  if (!(showFlags & lcp_forceshow) && !KnownExtension(path)) return LISTPLUGIN_ERROR;
   viewer->SetFlags(showFlags);
   viewer->history.clear();
   return viewer->Open(path) ? LISTPLUGIN_OK : LISTPLUGIN_ERROR;
@@ -1037,8 +1291,8 @@ int __stdcall ListSendCommand(HWND listWin, int command, int parameter) {
   auto* viewer = Viewer::From(listWin);
   if (!viewer) return LISTPLUGIN_ERROR;
   switch (command) {
-    case lc_copy: SendMessageW(viewer->reader, WM_COPY, 0, 0); return LISTPLUGIN_OK;
-    case lc_selectall: SendMessageW(viewer->reader, EM_SETSEL, 0, -1); return LISTPLUGIN_OK;
+    case lc_copy: viewer->Copy(); return LISTPLUGIN_OK;
+    case lc_selectall: viewer->SelectAll(); return LISTPLUGIN_OK;
     case lc_setpercent: viewer->SetPercent(parameter); return LISTPLUGIN_OK;
     case lc_newparams: viewer->SetFlags(parameter); return LISTPLUGIN_OK;
   }
