@@ -46,7 +46,18 @@ executable, so no extra DLL is needed.
   volume, chapter, section, and the first line becomes the title. Lines that
   end like a sentence, numbered list items and a plain list of chapter titles
   (repeated later) are left alone, as is a file with only one chapter line.
+  Lines such as `1.“犯强汉者，虽远必诛！”` or `2.豺狼当道` after a blank line
+  are chapters too when they are numbered 1, 2, 3 and so on, at least three
+  of them; the number must be followed directly by the title, so a Markdown
+  list item (`1. text`) is never one.
   Only the shown text changes, never the file.
+- Plain text paragraphs: each line of a `.txt` file is a paragraph, as most
+  Chinese novels are written, even without blank lines between them. A
+  hard-wrapped file (most lines broken near the same width, up to 160
+  columns, like Project Gutenberg books) is read as Markdown instead: lines
+  join into paragraphs that blank lines separate, and lines that start with
+  `　`, a tab or two spaces still begin a new one. Chinese lines join with no
+  space between them.
 - EPUB books: EPUB 2 and EPUB 3 `.epub` files open in a tab and are shown
   like Markdown, so find, text size, themes, printing and the contents sidebar
   all work. Each chapter of the reading order is converted from XHTML to
@@ -60,6 +71,9 @@ executable, so no extra DLL is needed.
   into the book), else from chapter lines styled as paragraphs, nested under
   the entries they fall in; those chapter titles are shown as headings in the
   text too.
+  Books made from plain text that lost their line breaks, a whole chapter in
+  one paragraph, are split again where each old paragraph's `　　` indent
+  (two or more full-width spaces) falls within the text.
   Links within the book move to their place, links to other files and the web
   open as usual, and the book's pictures are shown in the text. A picture
   standing for a rare character (sized in em, or of class `gaiji`) is drawn
@@ -123,7 +137,9 @@ executable, so no extra DLL is needed.
   GB18030 (GBK, GB2312) on a Windows whose code page is not East Asian when
   the text is mostly common Chinese characters, otherwise the Windows ANSI
   code page (Windows-1252 when the system code page is UTF-8); files over
-  64 MB are refused
+  64 MB are refused. In GBK text the undefined pair A3 A0, which old Chinese
+  text tools wrote to indent paragraphs, is shown as a full-width space
+  rather than a box
 - Ayu Dark and Ayu Light themes with the MarkText palettes, switched with the
   toolbar button or Ctrl+T
 - Find bar (Ctrl+F, F3 / Shift+F3)
@@ -167,7 +183,7 @@ executable, so no extra DLL is needed.
 ## Build
 
 ```powershell
-.\build.ps1          # Release build, writes bin\WinMR.exe and bin\WinMR.wlx64
+.\build.ps1          # Release build, writes bin\WinMR.exe, bin\WinMR.wlx64 and bin\WinMR-convert.exe
 .\build.ps1 -Test    # also runs the ctest suite (Markdown rendering, PDF and EPUB tests)
 .\build.ps1 -OutputDirectory D:\apps\WinMR
 ```
@@ -247,6 +263,31 @@ book's Markdown copy. `-WhatIf` lists what would be done:
 .\tools\convert-books.ps1 C:\Doc\Books -Recurse
 ```
 
+`bin\WinMR-convert.exe`, built with WinMR, converts every `.txt` and `.epub`
+book in a folder (or the files given) to a Markdown file beside it, for
+WinMR or any other Markdown viewer. Text is decoded as WinMR reads it
+(UTF-8, UTF-16, GBK/GB18030), and its chapters are found from the whole book.
+Besides the chapter lines WinMR knows (`第一章 ...`, `序言`, `1.标题`), it finds:
+
+- the titles of a contents list where they come again in the text, with
+  `(2)` or `（下）` as a part of that chapter;
+- series of short lines that number the same words 1, 2, 3 through the book
+  (`煮酒论英雄之一`, `1壮丽的废墟`, `半明半灭大明朝(2)`);
+- in a book with none of those, titles with a subtitle after a dash
+  (`梦幻帝京――汴梁的生活`, or only `――岳飞之死`).
+
+Hard wrapped lines are joined into paragraphs. An EPUB book is converted as WinMR
+shows it: its pictures go to a `<name>.images` folder, links within the book
+lead to anchors, the table of contents becomes headings, and such chapter
+lines in its text are added under them. Some books have chapters that none of
+these find; they keep plain paragraphs there. A book that already has a `.md`
+is skipped unless `-f` is given; `-r` also converts the folders below:
+
+```powershell
+.\bin\WinMR-convert.exe C:\Doc\Books        # writes C:\Doc\Books\<name>.md
+.\bin\WinMR-convert.exe -f -r C:\Doc\Books  # converts again, folders below too
+```
+
 ## Command line
 
 ```text
@@ -311,19 +352,21 @@ they end in `.md`, `.markdown`, `.txt`, `.pdf` or `.epub`.
 Every build also writes `WinMR.wlx64`, a 64-bit Lister plugin for Total
 Commander made from the same reader code, and `WinMR_wlx.zip`, the plugin
 packed with `pluginst.inf`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.md` and
-`LICENSE-PDFio.txt` for automatic installation. It shows Markdown, EPUB and
-PDF files, one document per Lister window: there are no tabs, find bar,
-printing or external editing. It does show the same rendering, pictures,
-fonts, themes and contents sidebar. EPUB books list their table of contents,
+`LICENSE-PDFio.txt` for automatic installation. It shows Markdown, plain
+text, EPUB and PDF files, one document per Lister window: there are no tabs,
+find bar, printing or external editing. It does show the same rendering,
+pictures, fonts, themes and contents sidebar. Text files get the same chapter
+headings and paragraphs as in WinMR, EPUB books list their table of contents,
 and PDFs list their bookmarks.
 
 To install it, open `WinMR_wlx.zip` in Total Commander (Enter or Ctrl+PgDn)
 and accept the install prompt, or open Configuration > Options > Plugins >
 Lister plugins (WLX), choose Add and pick `WinMR.wlx64`. Press F3 on a
-`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`, `.mdwn`, `.epub` or `.pdf`
-file. Other files, such as `.txt`, are shown only with Lister's "Show as"
-choice for plugins. Replace a loaded plugin only while Total Commander is
-closed; an older version must be replaced to get EPUB and PDF support.
+`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`, `.mdwn`, `.txt`, `.epub` or
+`.pdf` file; in Lister, key 1 still shows a `.txt` file as plain text. Other
+files are shown only with Lister's "Show as" choice for plugins. Replace a
+loaded plugin only while Total Commander is closed; an older version must be
+replaced to get text, EPUB and PDF support.
 
 | Keys | Action |
 | --- | --- |

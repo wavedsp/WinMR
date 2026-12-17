@@ -1,5 +1,5 @@
 [plugininstall]
-description=WinMR - Markdown, EPUB and PDF viewer with a contents sidebar
+description=WinMR - Markdown, text, EPUB and PDF viewer with a contents sidebar
 type=wlx
 file=WinMR.wlx
 defaultdir=WinMR

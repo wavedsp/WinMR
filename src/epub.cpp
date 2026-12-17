@@ -1133,7 +1133,22 @@ private:
     if (pre) { codeText += text; return; }
     if (code) { codeText += text; return; }
     if (table && !cell) return;
-    for (const char ch : text) {
+    static constexpr std::string_view indent = "\xE3\x80\x80";   // U+3000
+    for (size_t i = 0; i < text.size(); ++i) {
+      const char ch = text[i];
+      // Books made from plain text often lost their line breaks, leaving a
+      // whole chapter in one paragraph with each old paragraph's "　　"
+      // indent inside it: that indent starts a new paragraph.
+      if (text.substr(i).starts_with(indent) && text.substr(i + indent.size()).starts_with(indent) && !heading &&
+          !cell && openLink == std::string::npos) {
+        if (const char last = LastShown(line, line.size()); last && last != '\n') {
+          while (i < text.size() && (Space(text[i]) || text.substr(i).starts_with(indent)))
+            i += Space(text[i]) ? 1 : indent.size();
+          --i;
+          EndParagraph();
+          continue;
+        }
+      }
       if (Space(ch)) { space = plainSpace = true; continue; }
       ++textBytes;
       if (plainSpace && !plain.empty()) plain += ' ';

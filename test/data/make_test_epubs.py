@@ -256,7 +256,7 @@ CONVERTED = [
     ("vol2.html", page('<p id="top">卷二　共和</p>')),
     contents_page("toc2.html", [("ch3.html", "第三章　转折"), ("ch4.html", "第四章　结局"), ("after.html", "后记")]),
     chapter("ch3.html", "第三章　转折", "正文。"),
-    chapter("ch4.html", "第四章　结局", "正文。"),
+    chapter("ch4.html", "第四章　结局", "他走了。　　她留下。 　　<em>天黑　　了</em>，一　人。"),
     chapter("after.html", "后记", "完。"),
 ]
 

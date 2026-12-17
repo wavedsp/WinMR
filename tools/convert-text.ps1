@@ -16,8 +16,10 @@
 
   WinMR reads .txt files as Markdown and finds their chapter lines itself.
   With -Headings the first line becomes the title and chapter lines
-  ("第一章 ...", "第十回", "Chapter 3", 序言, 后记, ...) are written as
-  Markdown headings, for other Markdown viewers.
+  ("第一章 ...", "第十回", "Chapter 3", 序言, 后记, ..., or "1.标题" lines
+  numbered 1, 2, 3 after blank lines) are written as Markdown headings, for
+  other Markdown viewers. The GBK A3 A0 indent (U+E5E5, drawn as a box)
+  becomes a full-width space.
 
 .EXAMPLE
   .\tools\convert-text.ps1 'C:\Doc\Books\风雪定陵.txt' -Headings
@@ -84,6 +86,10 @@ if ($null -eq $text) {
   throw "Cannot tell the encoding of $source. Give it with -Encoding, e.g. -Encoding big5."
 }
 if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+# GBK leaves A3 A0 undefined and .NET decodes it to the private-use U+E5E5,
+# which fonts draw as a box; old Chinese text tools wrote it as the
+# full-width space that indents a paragraph.
+$text = $text.Replace([char]0xE5E5, [char]0x3000)
 
 $headingCount = 0
 if ($Headings) {
@@ -94,6 +100,21 @@ if ($Headings) {
   # or back part, or "Chapter <n>".
   $number = '[0-9０-９零〇一二三四五六七八九十百千两]+'
   $chapter = "^(?![0-9０-９]+[.)、．])(第$number[章回节卷部篇集](\s.*)?|(序|序言|自序|前言|引子|楔子|目录|尾声|后记|跋|结束语|附录)(\s.*)?|.*（代[序跋]）|(Chapter|CHAPTER|Part|PART)\s+\S+.*|(Prologue|Epilogue|Preface|Contents)\s*)$"
+  # "1.“犯强汉者，虽远必诛！”" after a blank line is a chapter when such
+  # lines run 1, 2, 3 for at least three; the longest run wins, so a short
+  # contents list before the chapters does not count.
+  $numbered = @{}
+  $run = @(); $best = @()
+  for ($i = 1; $i -lt $lines.Count; $i++) {
+    $line = $lines[$i].Trim([char[]]" `t　")
+    if ($lines[$i - 1].Trim([char[]]" `t　") -or $line.Length -gt 40 -or
+      $line -notmatch '^([0-9]{1,3})[.．、](?![\s0-9　])[^\x00-\x7f].*(?<![。，；：])$' -or $line.Substring($matches[1].Length + 1) -cmatch $chapter) { continue }
+    $n = [int]$matches[1]
+    if ($run.Count -and $n -eq $run[-1].N + 1) { $run += @{ N = $n; I = $i } }
+    elseif ($n -eq 1) { $run = @(@{ N = $n; I = $i }) }
+    if ($run.Count -ge $best.Count) { $best = $run }
+  }
+  if ($best.Count -ge 3) { foreach ($entry in $best) { $numbered[$entry.I] = $true } }
   $titled = $false
   for ($i = 0; $i -lt $lines.Count; $i++) {
     $line = $lines[$i].Trim([char[]]" `t　")
@@ -104,7 +125,7 @@ if ($Headings) {
       $headingCount++
       continue
     }
-    if ($line.Length -le 40 -and $line -cmatch $chapter) {
+    if ($numbered[$i] -or ($line.Length -le 40 -and $line -cmatch $chapter)) {
       # A blank line before and after keeps the heading out of a paragraph.
       $lines[$i] = "$newline## $line$newline"
       $headingCount++

@@ -106,7 +106,8 @@ bool LooksLikeGb18030(std::string_view bytes) {
     const auto trail = static_cast<unsigned char>(bytes[i + 1]);
     if (trail >= '0' && trail <= '9') { i += 4; continue; }   // four-byte sequence
     ++pairs;
-    if (lead >= 0xa1 && lead <= 0xfe && trail >= 0xa1 && trail <= 0xfe) ++common;
+    // A3 A0 is the full-width space old Chinese text tools wrote to indent.
+    if (lead >= 0xa1 && lead <= 0xfe && (trail >= 0xa1 || (lead == 0xa3 && trail == 0xa0)) && trail <= 0xfe) ++common;
     i += 2;
   }
   return pairs && common * 10 >= pairs * 8 &&
@@ -118,6 +119,9 @@ std::string Decode(UINT codePage, std::string_view bytes) {
   if (!count) throw std::runtime_error("Cannot decode this file.");
   std::wstring text(count, L'\0');
   MultiByteToWideChar(codePage, 0, bytes.data(), static_cast<int>(bytes.size()), text.data(), count);
+  // GBK leaves A3 A0 undefined, so Windows gives a private-use character
+  // that fonts draw as a box; it is the full-width space of that row.
+  if (codePage == 936 || codePage == Gb18030) std::replace(text.begin(), text.end(), L'\xe5e5', L'\x3000');
   return ToUtf8(text);
 }
 
@@ -309,6 +313,25 @@ unsigned Rank(std::wstring_view line, bool& latin) {
   return 0;
 }
 
+// The number of a chapter line such as "1.“犯强汉者，虽远必诛！”" or
+// "12、梦溪拾英", 0 for other lines. Such a line is a chapter only in a run
+// numbered 1, 2, 3 (see AddChapterHeadings). The title follows the number
+// at once, so a Markdown list item ("1. text") is never one.
+unsigned SequenceNumber(std::wstring_view line) {
+  if (line.size() > MaxChapterLine) return 0;
+  unsigned number = 0;
+  size_t at = 0;
+  for (; at < line.size() && at < 3 && Digit(line[at]); ++at)
+    number = number * 10 + (line[at] >= L'\xff10' ? line[at] - L'\xff10' : line[at] - L'0');
+  if (!at || at + 1 >= line.size() || std::wstring_view(L".．、").find(line[at]) == std::wstring_view::npos) return 0;
+  const auto title = line.substr(at + 1);
+  if (title.front() < 128 || LineSpace(title.front()) || Digit(title.front())) return 0;
+  if (std::wstring_view(L"。，；：").find(title.back()) != std::wstring_view::npos) return 0;
+  bool latin = false;
+  if (Rank(title, latin)) return 0;   // "1.第一章 ..." is an entry of a contents list
+  return number;
+}
+
 } // namespace
 
 unsigned ChapterRank(std::wstring_view line) {
@@ -316,12 +339,21 @@ unsigned ChapterRank(std::wstring_view line) {
   return Rank(line, latin);
 }
 
-std::string AddChapterHeadings(std::string text) {
-  struct Line {
-    size_t start, end;      // bytes, without the line end
-    unsigned rank;          // 0 for the title
-    std::wstring title;
-  };
+namespace {
+
+struct ChapterLine {
+  size_t start, end;      // bytes, without the line end
+  unsigned rank;          // 0 for the title
+  std::wstring title;
+  unsigned number = 0;    // of a numbered chapter, see SequenceNumber
+};
+
+// The chapter lines of plain text, as AddChapterHeadings marks them.
+// `markdown` is set, and nothing returned, when the text already has a
+// Markdown heading, unless `anyText`.
+std::vector<ChapterLine> FindChapterLines(std::string_view text, bool& markdown, bool anyText = false) {
+  using Line = ChapterLine;
+  markdown = false;
   std::vector<Line> found;
   bool fence = false, blankBefore = true, titled = false;
   for (size_t next = 0; next < text.size();) {
@@ -341,7 +373,12 @@ std::string AddChapterHeadings(std::string text) {
     if (indent < 4 && body.starts_with('#')) {
       size_t hashes = 0;
       while (hashes < body.size() && body[hashes] == '#') ++hashes;
-      if (hashes <= 6 && (hashes == body.size() || body[hashes] == ' ' || body[hashes] == '\t')) return text;
+      if (hashes <= 6 && (hashes == body.size() || body[hashes] == ' ' || body[hashes] == '\t')) {
+        if (!anyText) { markdown = true; return {}; }
+        blankBefore = false;
+        titled = true;
+        continue;
+      }
     }
     const bool afterBlank = blankBefore;
     blankBefore = false;
@@ -350,11 +387,30 @@ std::string AddChapterHeadings(std::string text) {
     try { wide = FromUtf8(line); } catch (const std::exception&) { titled = true; continue; }
     const auto trimmed = TrimLine(wide);
     if (trimmed.empty()) { blankBefore = true; continue; }
+    if (const unsigned number = afterBlank ? SequenceNumber(trimmed) : 0) {
+      found.push_back({lineStart, end, 2, std::wstring(trimmed), number});
+      titled = true;
+      continue;
+    }
     bool latin = false;
     const unsigned rank = Rank(trimmed, latin);
     if (rank && (!latin || afterBlank)) found.push_back({lineStart, end, rank, std::wstring(trimmed)});
     else if (!titled && trimmed.size() <= MaxChapterLine) found.push_back({lineStart, end, 0, std::wstring(trimmed)});
     titled = true;
+  }
+  // Numbered lines are chapters only in a run of at least three, numbered
+  // 1, 2, 3 and so on; a new 1 starts another run, and the longest wins, so
+  // a short contents list before the chapters does not count.
+  std::vector<size_t> run, best;
+  for (size_t i = 0; i < found.size(); ++i) {
+    if (!found[i].number) continue;
+    if (!run.empty() && found[i].number == found[run.back()].number + 1) run.push_back(i);
+    else if (found[i].number == 1) run = {i};
+    if (run.size() >= best.size()) best = run;
+  }
+  for (size_t i = found.size(); i-- > 0;) {
+    const bool chapter = best.size() >= 3 && std::find(best.begin(), best.end(), i) != best.end();
+    if (found[i].number && !chapter) found.erase(found.begin() + static_cast<std::ptrdiff_t>(i));
   }
   // A contents list written as plain lines names each chapter twice; the
   // chapter itself is the last one.
@@ -364,6 +420,15 @@ std::string AddChapterHeadings(std::string text) {
       [&](const Line& later) { return later.rank && later.title == found[i].title; });
     if (!repeated) headings.push_back(std::move(found[i]));
   }
+  return headings;
+}
+
+} // namespace
+
+std::string AddChapterHeadings(std::string text) {
+  using Line = ChapterLine;
+  bool markdown = false;
+  auto headings = FindChapterLines(text, markdown);
   const auto chapters = std::count_if(headings.begin(), headings.end(), [](const Line& line) { return line.rank != 0; });
   if (chapters < 2) return text;
   const bool title = !headings.empty() && headings.front().rank == 0;
@@ -515,6 +580,69 @@ int Advance(wchar_t ch, Face face) {
   return width;
 }
 
+// The character at the start of UTF-8 text, 0 for none. Characters beyond
+// the BMP come back as a high surrogate, enough to tell their class.
+char32_t FirstCharacter(std::string_view text) {
+  if (text.empty()) return 0;
+  const auto lead = static_cast<unsigned char>(text[0]);
+  const size_t length = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+  if (length == 1 || text.size() < length) return lead;
+  char32_t value = lead & (0x7f >> length);
+  for (size_t i = 1; i < length; ++i) value = value << 6 | (static_cast<unsigned char>(text[i]) & 0x3f);
+  return value > 0xffff ? 0xd800 : value;
+}
+
+// Chinese, Japanese and Korean characters, written two columns wide and with
+// no spaces between words.
+bool Wide(char32_t ch) {
+  return (ch >= 0x1100 && ch <= 0x115f) || (ch >= 0x2e80 && ch <= 0xa4cf) || (ch >= 0xac00 && ch <= 0xd7a3) ||
+    (ch >= 0xf900 && ch <= 0xfaff) || (ch >= 0xfe30 && ch <= 0xfe4f) || (ch >= 0xff00 && ch <= 0xff60) ||
+    (ch >= 0xd800 && ch <= 0xdbff);
+}
+
+// A line of plain text that starts a paragraph of its own: indented by an
+// ideographic space, a tab or two spaces.
+bool IndentedLine(std::string_view line) {
+  return line.starts_with("\xe3\x80\x80") || line.starts_with('\t') || line.starts_with("  ");
+}
+
+// Plain text is hard wrapped when its lines run on to the next at about the
+// same width, as Project Gutenberg books do at 70 columns; paragraphs are
+// then apart by blank lines. Otherwise each line is a paragraph.
+bool HardWrapped(std::string_view text) {
+  std::vector<size_t> widths;   // in columns, of each line followed by another line
+  size_t previous = 0;          // width of the line before, 0 when blank
+  for (size_t start = 0; start < text.size();) {
+    auto end = text.find('\n', start);
+    if (end == std::string_view::npos) end = text.size();
+    auto line = text.substr(start, end - start);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    size_t width = 0;
+    for (size_t at = 0; at < line.size();) {
+      const auto lead = static_cast<unsigned char>(line[at]);
+      const size_t length = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+      width += Wide(FirstCharacter(line.substr(at))) ? 2 : 1;
+      at += length;
+    }
+    auto rest = line;
+    while (!rest.empty() && (rest[0] == ' ' || rest[0] == '\t' || rest.starts_with("\xe3\x80\x80")))
+      rest.remove_prefix(rest[0] == ' ' || rest[0] == '\t' ? 1 : 3);
+    if (rest.empty()) width = 0;    // blank, perhaps with ideographic spaces
+    if (previous && width) widths.push_back(previous);
+    previous = width;
+    start = end + 1;
+  }
+  if (widths.size() < 8) return false;
+  std::sort(widths.begin(), widths.end());
+  const size_t limit = widths[widths.size() * 95 / 100];    // the wrap column, give or take a long line
+  if (limit > 160) return false;
+  const auto full = std::count_if(widths.begin(), widths.end(), [&](size_t width) { return width * 4 >= limit * 3; });
+  // Short paragraphs leave many short last lines, but still half the lines
+  // or more end right at the wrap column.
+  const auto atLimit = std::count_if(widths.begin(), widths.end(), [&](size_t width) { return width + 2 >= limit; });
+  return static_cast<size_t>(full) * 4 >= widths.size() * 3 || static_cast<size_t>(atLimit) * 2 >= widths.size();
+}
+
 struct List {
   unsigned next;    // number of the next ordered item
   bool ordered;
@@ -545,6 +673,10 @@ public:
   unsigned quoteDepth = 0;
   unsigned strongDepth = 0;
   unsigned codeDepth = 0;       // open inline code spans
+  unsigned spanDepth = 0;       // open spans of any kind, each an RTF group
+  bool plainText = false;       // a .txt file: lines are paragraphs, see SoftBreak
+  bool wrapped = false;         // the plain text is hard wrapped
+  size_t textEnd = 0;           // the source offset just past the last text
   // The table being written: its rows go out with a placeholder where the
   // cell definitions belong, filled in once every cell has been measured.
   size_t tableStart = 0;
@@ -1160,6 +1292,7 @@ public:
   void EnterSpan(MD_SPANTYPE type, void* detail) {
     Flush();
     if (!paragraph && !cell) StartParagraph();
+    ++spanDepth;
     document.rtf += "{";
     switch (type) {
       case MD_SPAN_EM: document.rtf += "\\i\\cf14 "; break;
@@ -1207,6 +1340,7 @@ public:
 
   void LeaveSpan(MD_SPANTYPE type) {
     Flush();
+    if (spanDepth) --spanDepth;
     if (type == MD_SPAN_STRONG && strongDepth) --strongDepth;
     if (type == MD_SPAN_CODE && codeDepth) --codeDepth;
     if (type == MD_SPAN_IMG) {
@@ -1227,6 +1361,27 @@ public:
       openLinks.pop_back();
     }
     document.rtf += "}";
+  }
+
+  // A line break inside a paragraph. In Markdown it is a space, as is a line
+  // of hard-wrapped plain text; other plain text keeps each line a paragraph,
+  // as do indented lines. Lines joined from Chinese text get no space.
+  void SoftBreak() {
+    if (!plainText) {
+      Write(L" ");
+      return;
+    }
+    const auto end = source.find('\n', std::min(textEnd, source.size()));
+    const auto line = end == std::string_view::npos ? std::string_view{} : source.substr(end + 1);
+    // A span is an RTF group, so a paragraph cannot end inside one.
+    if ((!wrapped || IndentedLine(line)) && paragraph && !heading && !cell && !spanDepth && !inFace) {
+      StartParagraph();
+      return;
+    }
+    const auto first = line.find_first_not_of(" \t");
+    if (first != std::string_view::npos && !document.text.empty() && Wide(document.text.back()) &&
+      Wide(FirstCharacter(line.substr(first)))) return;
+    Write(L" ");
   }
 };
 
@@ -1307,11 +1462,13 @@ SourcePlace LocateSource(std::string_view markdown, size_t offset) {
 }
 
 Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme, int scalePercent,
-  const PictureSource& pictures, const TextFonts* fonts) {
+  const PictureSource& pictures, const TextFonts* fonts, bool plainText) {
   if (markdown.size() > std::numeric_limits<MD_SIZE>::max()) throw std::runtime_error("Markdown is too large.");
   Renderer renderer(widthTwips, theme, scalePercent, pictures);
   renderer.source = markdown;
   renderer.fonts = fonts;
+  renderer.plainText = plainText;
+  renderer.wrapped = plainText && HardWrapped(markdown);
   renderer.AddFaces();
   // Front matter is metadata for static site generators and note apps, not
   // part of the text; it is shown as a YAML block, as MarkText does, rather
@@ -1341,6 +1498,8 @@ Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme, 
   };
   parser.text = [](MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* context) {
     auto& output = *static_cast<Renderer*>(context);
+    if (text >= output.source.data() && text < output.source.data() + output.source.size())
+      output.textEnd = static_cast<size_t>(text - output.source.data()) + size;
     if (output.hideText) return 0;
     if (output.code) {
       output.Mark(output.Position() + static_cast<long>(output.codeText.size()), text);
@@ -1355,7 +1514,7 @@ Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme, 
     output.FaceFor(text);
     output.Flush();
     output.Mark(output.Position(), text);
-    if (type == MD_TEXT_SOFTBR) output.Write(L" ");
+    if (type == MD_TEXT_SOFTBR) output.SoftBreak();
     else if (type == MD_TEXT_BR) output.Write(L"\v");
     else if (type == MD_TEXT_NULLCHAR) output.Write(L"\ufffd");
     else if (type == MD_TEXT_ENTITY) output.WriteFaced(DecodeEntity({text, size}));
@@ -1373,5 +1532,429 @@ Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme, 
 }
 
 std::wstring DecodeHtmlEntity(std::string_view entity) { return DecodeEntity(entity); }
+
+// ===================== Plain text books as Markdown =======================
+
+namespace {
+
+constexpr unsigned ContentsEntry = 1;   // in BookLevels: a line of a contents list
+constexpr unsigned Subtitle = 100;      // the subtitle of the heading above
+
+bool ClauseEnd(wchar_t ch) { return std::wstring_view(L"。，；：,;:.").find(ch) != std::wstring_view::npos; }
+
+// The last character but closing quotes: "“好。”" ends a sentence.
+wchar_t LastMark(std::wstring_view line) {
+  while (line.size() > 1 && std::wstring_view(L"”’」』\"'）)").find(line.back()) != std::wstring_view::npos)
+    line.remove_suffix(1);
+  return line.empty() ? 0 : line.back();
+}
+
+// Without a leading "12." or "12、".
+std::wstring_view WithoutNumber(std::wstring_view line) {
+  size_t at = 0;
+  while (at < line.size() && at < 3 && Digit(line[at])) ++at;
+  if (at && at + 1 < line.size() && std::wstring_view(L".．、)）").find(line[at]) != std::wstring_view::npos)
+    return TrimLine(line.substr(at + 1));
+  return line;
+}
+
+// The length of a part number at the end, "(2)" or "（下）", else 0.
+size_t PartSuffix(std::wstring_view line) {
+  if (line.empty() || (line.back() != L')' && line.back() != L'）')) return 0;
+  const auto open = line.find_last_of(L"(（");
+  if (open == std::wstring_view::npos || open == 0) return 0;
+  const auto inner = line.substr(open + 1, line.size() - open - 2);
+  if (inner.empty() || inner.size() > 3) return 0;
+  const bool part = std::all_of(inner.begin(), inner.end(), [](wchar_t ch) {
+    return Numeral(ch) || std::wstring_view(L"上中下续續").find(ch) != std::wstring_view::npos;
+  });
+  return part ? line.size() - open : 0;
+}
+
+// A title of a contents list without its number and part.
+std::wstring ContentsTitle(std::wstring_view line) {
+  line = WithoutNumber(TrimLine(line));
+  if (const size_t part = PartSuffix(line)) line = TrimLine(line.substr(0, line.size() - part));
+  return std::wstring(line);
+}
+
+// The number at the start of `text` (12, １２ or 十二, up to 999) and its
+// length, 0 when there is none.
+size_t ParseNumber(std::wstring_view text, unsigned& value, bool& chinese) {
+  value = 0;
+  chinese = false;
+  size_t at = 0;
+  if (!text.empty() && Digit(text[0])) {
+    while (at < text.size() && Digit(text[at])) {
+      value = value * 10 + (text[at] >= L'\xff10' ? text[at] - L'\xff10' : text[at] - L'0');
+      if (++at > 3) return 0;
+    }
+    return at;
+  }
+  static constexpr std::wstring_view units = L"一二三四五六七八九";
+  unsigned total = 0, current = 0;
+  for (; at < text.size() && at < 6; ++at) {
+    const wchar_t ch = text[at];
+    if (ch == L'〇' || ch == L'零') current = 0;
+    else if (ch == L'两') current = 2;
+    else if (const auto unit = units.find(ch); unit != std::wstring_view::npos) current = static_cast<unsigned>(unit) + 1;
+    else if (ch == L'十') { total += (current ? current : 1) * 10; current = 0; }
+    else if (ch == L'百') { total += (current ? current : 1) * 100; current = 0; }
+    else break;
+  }
+  value = total + current;
+  chinese = true;
+  return value ? at : 0;
+}
+
+// The heading level of each line of a book (0 for text, ContentsEntry for
+// a line of its contents list), from the whole text: chapter lines as
+// AddChapterHeadings finds them, the titles of a contents list where they
+// come again, and series of short lines numbered 1, 2, 3 after the same
+// words ("煮酒论英雄之一", "之二", ...). `eligible` limits the lines that may
+// become headings.
+std::vector<unsigned> BookLevels(std::string_view text, const std::vector<std::wstring>& lines,
+  const std::vector<size_t>& starts, bool wrapped, const std::vector<bool>& eligible) {
+  const size_t count = lines.size();
+  std::vector<unsigned> levels(count, 0);
+  std::vector<bool> afterBlank(count, true);
+  for (size_t i = 1; i < count; ++i) afterBlank[i] = TrimLine(lines[i - 1]).empty();
+  const auto free = [&](size_t i) { return eligible[i] && !levels[i]; };
+
+  // A contents list: three or more short lines in a row in the first third
+  // of the book, whose titles come again later on lines of their own; a
+  // title that comes again ("(2)", "（下）") is a part of that chapter.
+  // Hard wrapped text has rows of short lines anywhere, so it is skipped.
+  bool contents = false;
+  if (!wrapped) {
+    const auto entry = [&](size_t i) {
+      const auto line = TrimLine(lines[i]);
+      return eligible[i] && !line.empty() && line.size() <= MaxChapterLine && !ClauseEnd(LastMark(line));
+    };
+    size_t bestStart = 0, bestEnd = 0;
+    for (size_t i = 0; i < std::max<size_t>(count / 3, 1) && i < count;) {
+      if (!entry(i)) { ++i; continue; }
+      size_t end = i;
+      while (end < count && entry(end)) ++end;
+      if (end - i > bestEnd - bestStart) { bestStart = i; bestEnd = end; }
+      i = end;
+    }
+    if (bestEnd - bestStart >= 3) {
+      std::vector<std::wstring> titles;
+      for (size_t i = bestStart; i < bestEnd; ++i) {
+        auto title = ContentsTitle(lines[i]);
+        if (title.size() >= 2 && std::find(titles.begin(), titles.end(), title) == titles.end()) titles.push_back(title);
+      }
+      std::vector<std::pair<size_t, size_t>> matches;   // line, title
+      std::vector<bool> matched(titles.size());
+      for (size_t i = bestEnd; i < count; ++i) {
+        const auto line = TrimLine(lines[i]);
+        if (!eligible[i] || line.empty() || line.size() > 60 || ClauseEnd(LastMark(line))) continue;
+        const auto key = WithoutNumber(line);
+        size_t best = titles.size();
+        for (size_t t = 0; t < titles.size(); ++t) {
+          if (!key.starts_with(titles[t])) continue;
+          const auto rest = key.substr(titles[t].size());
+          if (!rest.empty() && !LineSpace(rest.front()) && rest.front() != L'(' && rest.front() != L'（') continue;
+          if (best == titles.size() || titles[t].size() > titles[best].size()) best = t;
+        }
+        if (best == titles.size()) continue;
+        matches.emplace_back(i, best);
+        matched[best] = true;
+      }
+      const auto found = static_cast<size_t>(std::count(matched.begin(), matched.end(), true));
+      if (found >= 3 && found * 3 >= titles.size()) {
+        contents = true;
+        for (size_t i = bestStart; i < bestEnd; ++i) levels[i] = ContentsEntry;
+        std::vector<bool> seen(titles.size());
+        for (const auto& [line, title] : matches) {
+          levels[line] = seen[title] ? 3 : 2;
+          seen[title] = true;
+        }
+      }
+    }
+  }
+
+  // Chapter lines (第一章, 序言, Chapter 3, a numbered run).
+  {
+    bool markdown = false;
+    const auto found = FindChapterLines(text, markdown, true);
+    bool volumes = false;
+    for (const auto& line : found) volumes = volumes || line.rank == 1;
+    for (const auto& line : found) {
+      if (!line.rank) continue;
+      const auto i = static_cast<size_t>(std::upper_bound(starts.begin(), starts.end(), line.start) - starts.begin()) - 1;
+      if (i < count && free(i)) levels[i] = line.rank == 1 ? 2 : line.rank + (volumes ? 1 : 0);
+    }
+  }
+
+  // A named part spaced out: "前 言".
+  for (size_t i = 0; i < count; ++i) {
+    const auto line = TrimLine(lines[i]);
+    if (!free(i) || line.size() > 10 || line.find_first_of(L" \x3000") == std::wstring_view::npos) continue;
+    if (wrapped && !afterBlank[i]) continue;
+    std::wstring joined;
+    for (const wchar_t ch : line) if (!LineSpace(ch)) joined += ch;
+    bool latin = false;
+    if (Rank(joined, latin) && !latin) levels[i] = 2;
+  }
+
+  // Series: short lines that number the same words 1, 2, 3, at least three,
+  // spread through the book rather than a list. When a contents list gave
+  // the chapters, a series is the sections of one ("大战之一").
+  struct Candidate {
+    size_t line;
+    unsigned value;
+    std::wstring label;   // the words and the number, "煮酒论英雄之三"
+  };
+  std::map<std::wstring, std::vector<Candidate>> series;
+  const auto shortLine = [&](size_t i) {
+    const auto line = TrimLine(lines[i]);
+    return free(i) && !line.empty() && line.size() <= 50 && !ClauseEnd(LastMark(line)) && (afterBlank[i] || !wrapped);
+  };
+  for (size_t i = 0; i < count; ++i) {
+    if (!shortLine(i)) continue;
+    const auto line = TrimLine(lines[i]);
+    bool latin = false;
+    if (Rank(line, latin)) continue;
+    for (size_t at = 0; at < line.size() && at <= 15; ++at) {
+      if (std::wstring_view(L"。，；：！？,;!?").find(line[at]) != std::wstring_view::npos) break;
+      if (!Numeral(line[at]) || (at && Numeral(line[at - 1]))) continue;
+      unsigned value = 0;
+      bool chinese = false;
+      const size_t length = ParseNumber(line.substr(at), value, chinese);
+      if (!length || !value) continue;
+      const wchar_t next = at + length < line.size() ? line[at + length] : 0;
+      if (next < 128 && (iswalnum(next) || next == L'%')) continue;
+      if (std::wstring_view(L"年月日号岁%").find(next) != std::wstring_view::npos && next) continue;
+      if (!at && chinese && std::wstring_view(L"、.．　 ").find(next) == std::wstring_view::npos) continue;
+      std::wstring key;   // "追捕 （" and "追捕（" are one series
+      for (const wchar_t ch : line.substr(0, at)) if (!LineSpace(ch)) key += ch;
+      series[key].push_back({i, value, std::wstring(line.substr(0, at + length))});
+    }
+  }
+  std::vector<std::wstring> labels;
+  for (const auto& [prefix, candidates] : series) {
+    std::vector<const Candidate*> run, best;
+    for (const auto& candidate : candidates) {
+      if (!run.empty() && candidate.value == run.back()->value + 1 && candidate.line > run.back()->line) run.push_back(&candidate);
+      else if (candidate.value == 1) run = {&candidate};
+      if (run.size() >= best.size()) best = run;
+    }
+    if (best.size() < 3 || best.back()->line - best.front()->line < 8 * (best.size() - 1)) continue;
+    // Parts of one chapter, "半明半灭大明朝(2)", go under the first.
+    const bool parts = !prefix.empty() && (prefix.back() == L'(' || prefix.back() == L'（');
+    for (const auto* candidate : best) {
+      if (free(candidate->line))
+        levels[candidate->line] = (contents ? 3 : 2) + (parts && candidate != best.front() ? 1 : 0);
+      if (!prefix.empty()) labels.push_back(candidate->label);
+    }
+  }
+  // Another line naming one of them ("二读五胡录，煮酒论英雄之七（下）") is a part.
+  for (size_t i = 0; i < count && !labels.empty(); ++i) {
+    if (!shortLine(i)) continue;
+    const auto line = TrimLine(lines[i]);
+    for (const auto& label : labels) {
+      const auto at = line.find(label);
+      if (at == std::wstring_view::npos) continue;
+      const size_t end = at + label.size();
+      if (end < line.size() && Numeral(line[end])) continue;
+      levels[i] = 3;
+      break;
+    }
+  }
+
+  // Last, in a book with no chapters found: titles with a subtitle after a
+  // dash ("梦幻帝京――汴梁的生活"), or only the subtitle ("――岳飞之死"),
+  // on a paragraph of their own. A subtitle line under a short title line
+  // belongs to it. "——张祜《洛阳春望》" names the poet of a quote.
+  if (std::count_if(levels.begin(), levels.end(), [](unsigned level) { return level >= 2; }) < 3) {
+    const auto indented = [&](size_t i) { return i >= count || lines[i].empty() || LineSpace(lines[i][0]); };
+    const auto paragraph = [&](size_t i) {
+      return !wrapped || ((afterBlank[i] || indented(i)) && (i + 1 >= count || indented(i + 1)));
+    };
+    const auto titleEnd = [](std::wstring_view line) {
+      const wchar_t last = LastMark(line);
+      return !ClauseEnd(last) && std::wstring_view(L"！？!?…—―-").find(last) == std::wstring_view::npos &&
+        line.find_first_of(L"。！？!?；;") == std::wstring_view::npos;
+    };
+    std::vector<size_t> found;
+    for (size_t i = 0; i < count; ++i) {
+      const auto line = TrimLine(lines[i]);
+      if (!free(i) || line.empty() || line.size() > MaxChapterLine || !paragraph(i) || !titleEnd(line)) continue;
+      const auto dash = line.find_first_of(L"—―");
+      if (dash == std::wstring_view::npos) continue;
+      if (!dash && (line.back() == L'》' || line.find_first_not_of(L"—―") == std::wstring_view::npos)) continue;
+      found.push_back(i);
+    }
+    if (found.size() >= 3 && found.back() - found.front() >= 8 * (found.size() - 1)) {
+      for (const size_t i : found) {
+        const auto line = TrimLine(lines[i]);
+        size_t above = i;
+        while (above && TrimLine(lines[above - 1]).empty() && i - above < 1) --above;
+        if (above && line.find_first_of(L"—―") == 0) {
+          const auto title = TrimLine(lines[above - 1]);
+          if (free(above - 1) && !title.empty() && title.size() <= MaxChapterLine && paragraph(above - 1) && titleEnd(title) &&
+              title.find_first_of(L"—―（）()《》") == std::wstring_view::npos) {
+            levels[above - 1] = 2;
+            levels[i] = Subtitle;
+            continue;
+          }
+        }
+        levels[i] = 2;
+      }
+    }
+  }
+  return levels;
+}
+
+// Splits UTF-8 text into lines (without CR LF) and where each starts.
+void SplitLines(std::string_view text, std::vector<std::wstring>& lines, std::vector<size_t>& starts) {
+  for (size_t start = 0; start <= text.size();) {
+    auto end = text.find('\n', start);
+    if (end == std::string_view::npos) end = text.size();
+    auto line = text.substr(start, end - start);
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    starts.push_back(start);
+    try { lines.push_back(FromUtf8(line)); } catch (const std::exception&) { lines.push_back(L"\x1"); }
+    start = end + 1;
+  }
+}
+
+// Text as Markdown that shows it as written: characters Markdown would read
+// as syntax are escaped, and at a line start so are list markers and rules.
+std::string MarkdownText(std::wstring_view text, bool lineStart) {
+  std::wstring result;
+  for (const wchar_t ch : text) {
+    if (std::wstring_view(L"\\`*_[]<>|~&#").find(ch) != std::wstring_view::npos) result += L'\\';
+    result += ch;
+  }
+  if (lineStart && !result.empty()) {
+    size_t digits = 0;
+    while (digits < result.size() && result[digits] >= L'0' && result[digits] <= L'9') ++digits;
+    if (std::wstring_view(L"-+=").find(result[0]) != std::wstring_view::npos) result.insert(0, 1, L'\\');
+    else if (digits && digits < result.size() && (result[digits] == L'.' || result[digits] == L')'))
+      result.insert(digits, 1, L'\\');
+  }
+  return ToUtf8(result);
+}
+
+} // namespace
+
+std::string PlainTextToMarkdown(std::string_view text, std::wstring_view title) {
+  std::vector<std::wstring> lines;
+  std::vector<size_t> starts;
+  SplitLines(text, lines, starts);
+  const bool wrapped = HardWrapped(text);
+  const auto levels = BookLevels(text, lines, starts, wrapped, std::vector<bool>(lines.size(), true));
+  // A line well short of the wrap column ends its paragraph.
+  const auto width = [](std::wstring_view line) {
+    size_t columns = 0;
+    for (const wchar_t ch : line) columns += Wide(ch) ? 2 : 1;
+    return columns;
+  };
+  size_t wrapWidth = 0;
+  if (wrapped) {
+    std::vector<size_t> widths;
+    for (const auto& line : lines) if (!TrimLine(line).empty()) widths.push_back(width(line));
+    std::sort(widths.begin(), widths.end());
+    if (!widths.empty()) wrapWidth = widths[widths.size() * 95 / 100];
+  }
+
+  std::string out;
+  if (!title.empty()) out += "# " + MarkdownText(title, false) + "\n\n";
+  std::string paragraph;
+  bool contents = false;      // the paragraph is a contents list
+  wchar_t last = 0;           // the paragraph's last character
+  bool full = false;          // the line before ran to the wrap column
+  const auto flush = [&] {
+    if (!paragraph.empty()) out += paragraph + "\n\n";
+    paragraph.clear();
+    contents = false;
+  };
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto line = TrimLine(lines[i]);
+    const bool runsOn = full;
+    full = width(lines[i]) * 2 >= wrapWidth;
+    if (line.empty() || line == L"\x1") { flush(); continue; }
+    if (levels[i] == Subtitle) continue;
+    if (levels[i] >= 2) {
+      flush();
+      std::wstring heading(line);
+      for (size_t next = i + 1; next < lines.size() && next <= i + 2; ++next) {
+        if (levels[next] != Subtitle) continue;
+        heading += TrimLine(lines[next]);
+        break;
+      }
+      out += std::string(std::min(levels[i], 6u), '#') + " " + MarkdownText(heading, false) + "\n\n";
+      continue;
+    }
+    if (levels[i] == ContentsEntry) {
+      if (!contents) flush();
+      if (!paragraph.empty()) paragraph += "\\\n";
+      paragraph += MarkdownText(line, true);
+      contents = true;
+    } else if (wrapped && runsOn && !paragraph.empty() && !contents && !IndentedLine(ToUtf8(lines[i]))) {
+      // A hard wrapped line runs on; Chinese needs no space between them.
+      if (!Wide(last) || !Wide(line.front())) paragraph += ' ';
+      paragraph += MarkdownText(line, false);
+    } else {
+      flush();
+      paragraph = MarkdownText(line, true);
+    }
+    last = line.back();
+  }
+  flush();
+  while (out.ends_with("\n\n")) out.pop_back();
+  return out;
+}
+
+std::string AddParagraphChapters(std::string markdown) {
+  std::vector<std::wstring> lines;
+  std::vector<size_t> starts;
+  SplitLines(markdown, lines, starts);
+  // A paragraph of one line of text, not Markdown syntax.
+  std::vector<bool> eligible(lines.size());
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto& line = lines[i];
+    if (line.empty() || std::wstring_view(L"#>|!`-*[< \t").find(line[0]) != std::wstring_view::npos) continue;
+    if (line.ends_with(L'\\')) continue;
+    if ((i && !lines[i - 1].empty()) || (i + 1 < lines.size() && !lines[i + 1].empty())) continue;
+    eligible[i] = true;
+  }
+  // Escapes go, so that "1\.标题" is read as "1.标题".
+  std::vector<std::wstring> plain(lines.size());
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (!eligible[i]) continue;
+    for (size_t at = 0; at < lines[i].size(); ++at) {
+      if (lines[i][at] == L'\\' && at + 1 < lines[i].size()) ++at;
+      plain[i] += lines[i][at];
+    }
+  }
+  const auto levels = BookLevels(markdown, plain, starts, false, eligible);
+  if (std::count_if(levels.begin(), levels.end(), [](unsigned level) { return level >= 2; }) < 2) return markdown;
+  // A book with headings of its own keeps them; those found are parts of
+  // the one before them ("追捕（2）" in "第一章").
+  const auto headingLevel = [&](size_t i) -> unsigned {
+    size_t hashes = 0;
+    while (hashes < lines[i].size() && lines[i][hashes] == L'#') ++hashes;
+    return hashes && hashes <= 6 && hashes < lines[i].size() && lines[i][hashes] == L' ' ? static_cast<unsigned>(hashes) : 0;
+  };
+  size_t own = 0;
+  for (size_t i = 0; i < lines.size(); ++i) own += headingLevel(i) ? 1 : 0;
+  unsigned above = 1;   // the level of the book's last heading
+  std::string result;
+  size_t copied = 0;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (const auto level = headingLevel(i)) above = level;
+    if (levels[i] < 2 || levels[i] == Subtitle) continue;
+    const unsigned level = own >= 3 ? above + levels[i] - 1 : levels[i];
+    result.append(markdown, copied, starts[i] - copied);
+    result += std::string(std::min(level, 6u), '#') + " ";
+    copied = starts[i];
+  }
+  result.append(markdown, copied, std::string::npos);
+  return result;
+}
 
 } // namespace winmr

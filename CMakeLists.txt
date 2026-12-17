@@ -102,6 +102,16 @@ set_target_properties(WinMR PROPERTIES
 )
 target_compile_definitions(WinMR PRIVATE _WIN32_WINNT=0x0A00)
 
+# WinMR-convert.exe: converts the .txt and .epub books in a folder to Markdown.
+add_executable(WinMRConvert src/convert.cpp)
+target_link_libraries(WinMRConvert PRIVATE winmr_epub)
+set_target_properties(WinMRConvert PROPERTIES
+  OUTPUT_NAME WinMR-convert
+  RUNTIME_OUTPUT_DIRECTORY "${WINMR_OUTPUT}"
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG "${WINMR_OUTPUT}"
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE "${WINMR_OUTPUT}"
+)
+
 # WinMR.wlx64, the Lister plugin, built next to WinMR.exe. It shows Markdown,
 # EPUB and PDF like WinMR.exe, with the same page view for PDF.
 add_library(WinMRLister SHARED src/lister.cpp src/pdfview.cpp src/lister.rc src/lister.def)
@@ -152,7 +162,7 @@ if(BUILD_TESTING)
 endif()
 
 if(MSVC)
-  foreach(target winmr_document winmr_reader winmr_pdf winmr_epub WinMR WinMRLister)
+  foreach(target winmr_document winmr_reader winmr_pdf winmr_epub WinMR WinMRLister WinMRConvert)
     target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
   endforeach()
   if(BUILD_TESTING)

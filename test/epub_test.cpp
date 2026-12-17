@@ -149,6 +149,9 @@ void CheckSupplemented(const fs::path& data) {
   // entries are left as they are.
   Check(StartsAt(book, book.contents[3].offset, "## 第二章　继续\n"), "chapter from a contents page misplaced");
   Check(!StartsAt(book, book.contents[0].offset, "#"), "an entry of the book's own contents changed");
+  // A chapter run together into one paragraph is split at the old "　　"
+  // indents, even inside emphasis; a single "　" is text.
+  Check(Has(book.markdown, "他走了。\n\n她留下。\n\n*天黑*\n\n*了*，一　人。\n"), "run-together paragraphs not split");
 
   const auto styled = Read(data / L"styled.epub");
   Check(styled.contents.size() == 3, "styled.epub should have 3 contents entries");

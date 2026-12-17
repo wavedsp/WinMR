@@ -1445,7 +1445,7 @@ public:
       throw std::runtime_error("The paper is too small to print on.");
 
     const auto document = winmr::RenderMarkdown(tab->source, body.right - body.left - 60, winmr::Theme::AyuLight, 100,
-      Pictures(*tab), tab->book ? &tab->book->fonts : nullptr);
+      Pictures(*tab), tab->book ? &tab->book->fonts : nullptr, winmr::IsPlainText(tab->path));
     job.edit = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | ES_MULTILINE, 0, 0, 0, 0, window, nullptr,
       GetModuleHandleW(nullptr), nullptr);
     if (!job.edit) throw std::runtime_error("Cannot create the print layout.");
@@ -1546,7 +1546,8 @@ public:
         if (error || modifiedAfter != modified || sizeAfter != size)
           throw std::runtime_error("The file changed while it was being read.");
         auto document = winmr::RenderMarkdown(source, TextWidthTwips(), colors->theme, textScale,
-          book ? BookPictures(book, BookKey(tab->path, modified, size)) : Pictures(*tab), book ? &book->fonts : nullptr);
+          book ? BookPictures(book, BookKey(tab->path, modified, size)) : Pictures(*tab), book ? &book->fonts : nullptr,
+          winmr::IsPlainText(tab->path));
         if (book) ApplyContents(document, *book);
         tab->source = std::move(source);
         tab->book = std::move(book);
@@ -1563,7 +1564,7 @@ public:
         }
       } else if (tab->renderWidth != TextWidthTwips() || tab->renderScale != textScale) {
         tab->document = winmr::RenderMarkdown(tab->source, TextWidthTwips(), colors->theme, textScale, Pictures(*tab),
-          tab->book ? &tab->book->fonts : nullptr);
+          tab->book ? &tab->book->fonts : nullptr, winmr::IsPlainText(tab->path));
         if (tab->book) ApplyContents(tab->document, *tab->book);
         tab->renderWidth = TextWidthTwips();
         tab->renderScale = textScale;

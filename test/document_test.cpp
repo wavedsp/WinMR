@@ -193,6 +193,8 @@ int main() {
       encoding = winmr::Encoding::Unknown;
       Check(winmr::ReadMarkdown(temporary, encoding) == "# 中文\r\n第一章，开始。\r\n" &&
         encoding == winmr::Encoding::Gb18030, "GBK text decodes as GB18030");
+      write("\xa3\xa0\xa3\xa0\xd6\xd0\xce\xc4\xa1\xa3\r\n");
+      Check(read() == "\u3000\u3000中文。\r\n", "GBK A3 A0 indent is a full-width space");
       write("Les caf\xe9s, l'\xe9l\xe8ve et la for\xeat\n");
       encoding = winmr::Encoding::Unknown;
       Check(winmr::ReadMarkdown(temporary, encoding) == "Les caf\xc3\xa9s, l'\xc3\xa9l\xc3\xa8ve et la for\xc3\xaat\n" &&
@@ -219,9 +221,85 @@ int main() {
       parts.headings[1].title == L"Chapter 1" && parts.headings[1].level == 2 &&
       parts.headings[2].title == L"CHAPTER II. The Road" && parts.headings[2].level == 2, "English chapter headings");
     for (const auto* unchanged : {"# Notes\n\nChapter 1\n\nChapter 2\n", "Title\n\nChapter 1\n\nText.\n",
-      "```\nChapter 1\n\nChapter 2\n```\n"})
+      "```\nChapter 1\n\nChapter 2\n```\n", "目录\n\n1. 买菜\n\n2. 做饭\n\n3. 洗碗\n", "书\n\n1.开始\n\n3.结束\n\n4.后来\n"})
       Check(winmr::AddChapterHeadings(unchanged) == unchanged, "Text kept as it is");
+    // Chapters numbered 1, 2, 3 after a blank line; a contents list is not.
+    Check(winmr::AddChapterHeadings("1.汉者　2.豺狼　3.英雄\n1.汉者\n\n1.“犯强汉者，虽远必诛！”\n——副题\n正文。\n\n"
+      "2.豺狼当道　安问狐狸\n正文。\n\n3.英雄一跌千古恨\n正文。\n\n5.不在其中\n") ==
+      "1.汉者　2.豺狼　3.英雄\n1.汉者\n\n# 1.“犯强汉者，虽远必诛！”\n——副题\n正文。\n\n# 2.豺狼当道　安问狐狸\n正文。\n\n"
+      "# 3.英雄一跌千古恨\n正文。\n\n5.不在其中\n", "Numbered Chinese chapters");
+    {
+      // Book conversion: a contents list whose titles come again, parts "(2)".
+      const auto filler = [](int lines) {
+        std::string text;
+        for (int i = 0; i < lines; ++i) {
+          text += "\u3000\u3000正文" + std::to_string(i);
+          for (int k = 0; k < i % 5 * 6; ++k) text += "长";
+          text += "。\n";
+        }
+        return text;
+      };
+      const auto contents = winmr::PlainTextToMarkdown(
+        "目录：\n1、混乱年代\n2、寂寂江山\n3、潘岳一县花\n4、历史中国\n\n混乱年代　　文 / 梅毅\n" + filler(5) +
+        "寂寂江山(1)\n" + filler(5) + "寂寂江山(2)\n" + filler(5) + "潘岳一县花\n" + filler(5) +
+        "历史中国很大\n" + filler(5), L"书");
+      Check(contents.starts_with("# 书\n\n## 目录：\n\n1、混乱年代\\\n2、寂寂江山\\\n3、潘岳一县花\\\n4、历史中国\n\n"
+        "## 混乱年代　　文 / 梅毅\n\n正文0。\n\n正文1长") &&
+        contents.find("\n## 寂寂江山(1)\n") != std::string::npos && contents.find("\n### 寂寂江山(2)\n") != std::string::npos &&
+        contents.find("\n## 潘岳一县花\n") != std::string::npos && contents.find("#  历史中国很大") == std::string::npos &&
+        contents.find("\n历史中国很大\n") != std::string::npos, "Contents titles found in the book");
+      // Series numbering the same words, with or without a prefix, spread
+      // through the book; another line naming one is its part.
+      const auto series = winmr::PlainTextToMarkdown(
+        "煮酒之一 东晋\n" + filler(8) + "煮酒之二 匈奴\n" + filler(8) + "二读，煮酒之二（下）\n" + filler(8) +
+        "煮酒之三 鲜卑\n" + filler(8) + "列表之一\n列表之二\n列表之三\n" + filler(2));
+      Check(series.find("## 煮酒之一 东晋\n") != std::string::npos && series.find("## 煮酒之三 鲜卑\n") != std::string::npos &&
+        series.find("### 二读，煮酒之二（下）\n") != std::string::npos && series.find("#  列表") == std::string::npos &&
+        series.find("\n列表之二\n") != std::string::npos, "Chapter series");
+      const auto numbered = winmr::PlainTextToMarkdown(
+        "1壮丽的废墟——回望元朝\n\n" + filler(8) + "2泥足的巨人\n\n" + filler(8) + "3经济危机下的帝国\n\n" + filler(8) +
+        "这年他有2匹马\n");
+      Check(numbered.find("## 1壮丽的废墟——回望元朝\n") != std::string::npos && numbered.find("## 3经济危机下的帝国\n") != std::string::npos &&
+        numbered.find("\n这年他有2匹马") != std::string::npos, "Chapters numbered without a dot");
+      // Hard wrapped paragraphs are joined; dashed titles, with a subtitle line.
+      std::string wrapped;
+      const std::string row = "汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉";
+      for (int part = 0; part < 3; ++part) {
+        wrapped += part ? "\u3000\u3000――副题" + std::to_string(part) + "\n" : "\u3000\u3000甲乙丙丁\n\u3000\u3000——副题0\n";
+        for (int i = 0; i < 3; ++i) wrapped += "\u3000\u3000" + row + "\n" + row + "\n" + row + "。\n";
+      }
+      const auto joined = winmr::PlainTextToMarkdown(wrapped);
+      Check(joined.starts_with("## 甲乙丙丁——副题0\n\n" + row + row + row + "。\n\n") &&
+        joined.find("\n## ――副题2\n") != std::string::npos && joined.find("\n——副题0") == std::string::npos,
+        "Hard wrapped book with dashed titles");
+      // An EPUB book with headings of its own: those found are its parts.
+      const auto epub = winmr::AddParagraphChapters(
+        "# 书\n\n## 第一章\n\n追捕 （1）\n\n" + std::string(30, 'x') + "\n\n追捕（2）\n\n" + "a\n\nb\n\nc\n\nd\n\ne\n\n"
+        "## 第二章\n\n## 第三章\n\n追捕（3）\n\n文\n");
+      Check(epub.find("\n### 追捕 （1）\n") != std::string::npos && epub.find("\n#### 追捕（2）\n") != std::string::npos &&
+        epub.find("\n#### 追捕（3）\n") != std::string::npos, "Paragraph chapters under the book's own headings");
+    }
     Check(winmr::IsPlainText(L"book.TXT") && !winmr::IsPlainText(L"book.md"), "Plain text detection");
+    // Plain text keeps a paragraph per line, but joins hard-wrapped lines.
+    const auto plain = [&](const std::string& text) {
+      return NativeText(reader, winmr::RenderMarkdown(text, 12000, winmr::Theme::AyuDark, 100, {}, nullptr, true));
+    };
+    Check(plain("\u3000\u3000第一段。\r\n第二段。\r\n\u3000\u3000第三段。\r\nOne *em\r\nphasis*\r\n").find(
+      L"\u3000\u3000第一段。\r第二段。\r\u3000\u3000第三段。\rOne em phasis") != std::wstring::npos,
+      "A paragraph per line of plain text, never inside a span");
+    std::string wrapped, wrappedChinese;
+    for (int i = 0; i < 10; ++i) {
+      wrapped += "This line of the book was wrapped at seventy columns by its editor\r\n";
+      wrappedChinese += "这一行文字被编辑按照三十个字的宽度折行了以便在终端里阅读方便\r\n";
+    }
+    wrapped += "  An indented line.\r\n";
+    const auto english = plain(wrapped);
+    Check(english.find(L"editor This line") != std::wstring::npos && english.find(L"editor\r  An indented") ==
+      std::wstring::npos && english.find(L"editor\rAn indented") != std::wstring::npos,
+      "Hard-wrapped text joined, an indented line apart");
+    Check(plain(wrappedChinese).find(L"方便这一行") != std::wstring::npos, "Wrapped Chinese joined with no space");
+    Check(NativeText(reader, winmr::RenderMarkdown("One\nTwo\n")).find(L"One Two") != std::wstring::npos,
+      "Markdown lines still join");
     Check(winmr::DecodeUrl(L"my%20notes%2Ecaf%C3%A9.md") == L"my notes.caf\u00e9.md", "URL escapes");
     Check(winmr::DecodeUrl(L"100%.md") == L"100%.md", "Incomplete escape kept");
     Check(winmr::DecodeUrl(L"bad%FF.md") == L"bad%FF.md", "Invalid UTF-8 escape kept");

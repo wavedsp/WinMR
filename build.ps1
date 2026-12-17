@@ -21,4 +21,5 @@ if ($Test) {
 }
 Write-Output "Executable: $(Join-Path $OutputDirectory 'WinMR.exe')"
 Write-Output "Lister plugin: $(Join-Path $OutputDirectory 'WinMR.wlx64')"
+Write-Output "Book converter: $(Join-Path $OutputDirectory 'WinMR-convert.exe')"
 Write-Output "Plugin package: $(Join-Path $OutputDirectory 'WinMR_wlx.zip')"

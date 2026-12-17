@@ -119,6 +119,22 @@ unsigned ChapterRank(std::wstring_view line);
 // added or removed, so a line number in the result is one in the file.
 std::string AddChapterHeadings(std::string text);
 
+// A plain text book (UTF-8) as a Markdown file for any Markdown viewer,
+// under the heading `title` when one is given. Unlike AddChapterHeadings it
+// looks at the whole book: besides chapter lines it finds the titles of a
+// contents list where they come again (a title that comes again, "(2)",
+// is a part of that chapter) and series of short lines numbering the same
+// words 1, 2, 3 ("煮酒论英雄之一", "1壮丽的废墟"). Each line becomes a
+// paragraph, or, in hard wrapped text, the lines between blank lines; the
+// contents list keeps its lines.
+std::string PlainTextToMarkdown(std::string_view text, std::wstring_view title = {});
+
+// Makes headings of the chapter lines of Markdown whose paragraphs are
+// single lines, such as a converted EPUB book, the same way. In a book with
+// headings of its own (three or more), those found are parts of the heading
+// before them.
+std::string AddParagraphChapters(std::string markdown);
+
 std::wstring Slug(std::wstring_view text);
 
 // Decodes %XX escapes in a link target. Returns the text unchanged when the
@@ -166,7 +182,11 @@ struct TextFonts {
 // `widthTwips` is the reader text width; tables are laid out to fill it.
 // `scalePercent` sizes fonts, spacing, indents and pictures, clamped to the
 // range above. Without a picture source every image is shown as a link.
+// `plainText` is for a .txt file: each line is a paragraph of its own unless
+// the text is hard wrapped, when only indented lines start one. Either way
+// no line is added or removed.
 Document RenderMarkdown(std::string_view markdown, int widthTwips = 12000, Theme theme = Theme::AyuDark,
-  int scalePercent = 100, const PictureSource& pictures = {}, const TextFonts* fonts = nullptr);
+  int scalePercent = 100, const PictureSource& pictures = {}, const TextFonts* fonts = nullptr,
+  bool plainText = false);
 
 } // namespace winmr

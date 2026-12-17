@@ -75,7 +75,7 @@ constexpr wchar_t ClassName[] = L"WinMR.Lister";
 constexpr wchar_t PdfClassName[] = L"WinMR.PdfView";   // registered by PdfView::Create
 constexpr wchar_t Section[] = L"WinMR";
 constexpr char DetectString[] =
-  R"(EXT="MD" | EXT="MARKDOWN" | EXT="MDOWN" | EXT="MKD" | EXT="MKDN" | EXT="MDWN" | EXT="PDF" | EXT="EPUB")";
+  R"(EXT="MD" | EXT="MARKDOWN" | EXT="MDOWN" | EXT="MKD" | EXT="MKDN" | EXT="MDWN" | EXT="TXT" | EXT="PDF" | EXT="EPUB")";
 
 constexpr UINT ScrollMessage = WM_APP + 1;   // sync the sidebar and Lister's percent after a scroll
 constexpr UINT PdfMessage = WM_APP + 2;      // the PDF view's page, zoom or load state changed
@@ -134,7 +134,7 @@ bool KnownExtension(const std::filesystem::path& path) {
   std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t ch) {
     return static_cast<wchar_t>(towlower(ch));
   });
-  for (const auto* known : {L".md", L".markdown", L".mdown", L".mkd", L".mkdn", L".mdwn", L".pdf", L".epub"}) {
+  for (const auto* known : {L".md", L".markdown", L".mdown", L".mkd", L".mkdn", L".mdwn", L".txt", L".pdf", L".epub"}) {
     if (extension == known) return true;
   }
   return false;
@@ -395,7 +395,7 @@ public:
     for (int pass = 0; pass < 2; ++pass) {
       try {
         auto rendered = winmr::RenderMarkdown(source, TextWidthTwips(), colors->theme, textScale, Pictures(),
-          book ? &book->fonts : nullptr);
+          book ? &book->fonts : nullptr, winmr::IsPlainText(path));
         if (book) ApplyContents(rendered, *book);
         winmr::ShowDocument(reader, rendered);
         document = std::move(rendered);
