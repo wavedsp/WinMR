@@ -1,0 +1,26 @@
+{
+  "md4c": {
+    "version": "7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4",
+    "url": "https://codeload.github.com/mity/md4c/tar.gz/7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4",
+    "sha256": "924d9a5443b7fa44a341feb027ae7bfd5db7696278920b17474799dce06ed959",
+    "source": "https://github.com/mity/md4c/tree/7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4",
+    "license": "MIT",
+    "purpose": "Markdown parser; src/md4c.c and src/entity.c are compiled into WinMR.exe."
+  },
+  "pdfio": {
+    "version": "1.6.7",
+    "url": "https://github.com/michaelrsweet/pdfio/releases/download/v1.6.7/pdfio-1.6.7.tar.gz",
+    "sha256": "4ca478ed8399ec0176b7cb849fd9c368305f357a985d44301d669170496e432a",
+    "source": "https://github.com/michaelrsweet/pdfio/tree/v1.6.7",
+    "license": "Apache-2.0",
+    "purpose": "PDF object reader for the bookmarks (outline) of PDF files; its C sources are compiled into WinMR.exe."
+  },
+  "zlib": {
+    "version": "1.3.2",
+    "url": "https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz",
+    "sha256": "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16",
+    "source": "https://github.com/madler/zlib/tree/v1.3.2",
+    "license": "Zlib",
+    "purpose": "Flate decompression used by PDFio; its C sources are compiled into WinMR.exe."
+  }
+}

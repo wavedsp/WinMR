@@ -1,0 +1,291 @@
+/************************************************************************
+ *
+ *  WinMR - Renderer Unit Test
+ *
+ *  FILE:      document_test.cpp
+ *
+ *  PURPOSE:   Feeds the generated RTF to a real, hidden RichEdit control
+ *             and checks the text it ends up holding, so a test passes only
+ *             if Windows accepts the RTF, not merely if the string looks
+ *             right. Also covers file encodings and link decoding.
+ *
+ *             Run by CTest as markdown_rendering (build.ps1 -Test).
+ *
+ *  Update:    2026.11 Created for WinMR
+ *
+ ************************************************************************/
+
+#include "document.h"
+#include "highlight.h"
+#include <windows.h>
+#include <richedit.h>
+#include <iostream>
+#include <fstream>
+#include <stdexcept>
+
+namespace {
+
+void Check(bool condition, const char* message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+struct Stream {
+  const std::string& text;
+  size_t offset = 0;
+};
+
+DWORD CALLBACK Read(DWORD_PTR cookie, LPBYTE bytes, LONG count, LONG* copied) {
+  auto& source = *reinterpret_cast<Stream*>(cookie);
+  const auto size = std::min(source.text.size() - source.offset, static_cast<size_t>(count));
+  memcpy(bytes, source.text.data() + source.offset, size);
+  source.offset += size;
+  *copied = static_cast<LONG>(size);
+  return 0;
+}
+
+std::wstring NativeText(HWND reader, const winmr::Document& document) {
+  Stream source{document.rtf};
+  EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&source), 0, Read};
+  SendMessageW(reader, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
+  Check(!stream.dwError, "RichEdit rejected the generated RTF");
+  GETTEXTLENGTHEX count{GTL_NUMCHARS | GTL_PRECISE, 1200};
+  std::wstring text(static_cast<size_t>(SendMessageW(reader, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&count), 0)) + 2, L'\0');
+  // GT_RAWTEXT, as the reader uses: positions then agree with EM_EXSETSEL.
+  GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)), GT_RAWTEXT, 1200, nullptr, nullptr};
+  const auto length = SendMessageW(reader, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
+    reinterpret_cast<LPARAM>(text.data()));
+  text.resize(static_cast<size_t>(length));
+  return text;
+}
+
+} // namespace
+
+int main() {
+  const HMODULE module = LoadLibraryW(L"Msftedit.dll");
+  const HWND reader = CreateWindowExW(0, MSFTEDIT_CLASS, L"", ES_MULTILINE,
+    0, 0, 1000, 800, nullptr, nullptr, nullptr, nullptr);
+  if (!reader) return 1;
+  const auto temporary = std::filesystem::temp_directory_path() /
+    (L"winmr-encoding-" + std::to_wstring(GetCurrentProcessId()) + L".md");
+  try {
+    const auto document = winmr::RenderMarkdown(
+      "# Hello **reader** &amp; `code`\n\n"
+      "A [link](https://example.com/a?x=1&amp;y=2) and ~~deleted~~ text.\n\n"
+      "| Name | Value |\n| --- | ---: |\n| alpha | **42** |\n\n"
+      "## After table\n\n"
+      "```cpp\nstd::string value = \"{\\\\}\";\n```\n\n"
+      "- [x] Done\n- [ ] Next\n\n"
+      "## After table\n\n"
+      "### \xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\x98\x80\n");
+    const auto native = NativeText(reader, document);
+    Check(document.headings.size() == 4, "Heading count");
+    Check(document.headings[0].title == L"Hello reader & code", "Inline heading formatting");
+    Check(document.headings[1].slug == L"after-table", "Heading slug");
+    Check(document.headings[2].slug == L"after-table-1", "Duplicate heading slug");
+    Check(document.links.size() == 1, "Link count");
+    Check(document.links[0].target == L"https://example.com/a?x=1&y=2", "Link entity decoding");
+    Check(native.find(L"alpha") != std::wstring::npos, "Table content");
+    Check(native.find(L"After table") != std::wstring::npos, "Content after table");
+    Check(native.find(L"std::string value = \"{\\\\}\";") != std::wstring::npos, "Literal code and RTF escaping");
+    Check(native.find(L"\u4e2d\u6587 \xd83d\xde00") != std::wstring::npos, "CJK and surrogate pairs");
+    // Every heading and link must land exactly where RichEdit puts it, even
+    // after tables, inside list items and in nested links.
+    const auto placed = winmr::RenderMarkdown(
+      "Intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | [cell](c.md) |\n\n"
+      "## After\n\n- ## Listed\n\n[![pic](p.png)](d.md) and [last](e.md)\n");
+    const auto placedText = NativeText(reader, placed);
+    for (const auto& heading : placed.headings) {
+      Check(placedText.compare(static_cast<size_t>(heading.sourcePosition), heading.title.size(), heading.title) == 0,
+        "Predicted heading position");
+    }
+    Check(placed.links.size() == 4, "Nested link count");
+    // RichEdit keeps the final paragraph mark out of its text.
+    Check(placed.text == placedText + L"\r", "Predicted text matches RichEdit, tables included");
+    for (const auto& link : placed.links) {
+      Check(placedText.compare(static_cast<size_t>(link.sourceStart), link.label.size(), link.label) == 0,
+        "Predicted link position");
+    }
+    const auto anchors = winmr::RenderMarkdown("# A\n# A-1\n# A\n# A\n");
+    Check(anchors.headings[0].slug == L"a" && anchors.headings[1].slug == L"a-1" &&
+      anchors.headings[2].slug == L"a-2" && anchors.headings[3].slug == L"a-3", "Unique slugs after a collision");
+    const auto light = winmr::RenderMarkdown("# Light\n", 12000, winmr::Theme::AyuLight);
+    Check(light.rtf.find("\\red250\\green250\\blue250") != std::string::npos, "Ayu Light page colour");
+    Check(NativeText(reader, light).find(L"Light") != std::wstring::npos, "Ayu Light renders");
+    // Text size scales fonts and spacing alike: body 12 pt and H1 22 pt at
+    // 100 % become 18 pt and 33 pt at 150 %; out of range sizes are clamped.
+    const auto larger = winmr::RenderMarkdown("# Big\n\nBody `code`\n", 12000, winmr::Theme::AyuDark, 150);
+    Check(larger.rtf.find("\\fs66") != std::string::npos && larger.rtf.find("\\fs36\\cf1\\sa225\\sl510") != std::string::npos &&
+      larger.rtf.find("\\fs33") != std::string::npos, "Text size scales headings, body and code");
+    Check(NativeText(reader, larger).find(L"Body code") != std::wstring::npos, "Scaled RTF renders");
+    // Columns are as wide as their content wants, and a table whose content
+    // fits leaves the rest of the page empty.
+    const auto edges = [](const std::string& rtf) {
+      std::vector<long> found;
+      for (size_t at = rtf.find("\\cellx"); at != std::string::npos; at = rtf.find("\\cellx", at + 1))
+        found.push_back(std::stol(rtf.substr(at + 6)));
+      return found;
+    };
+    const auto narrow = edges(winmr::RenderMarkdown("| # | Name |\n|---|---|\n| 1 | Alpha |\n", 12000).rtf);
+    Check(narrow.size() == 4 && narrow[0] < narrow[1] - narrow[0] && narrow[1] < 6000 && narrow[0] == narrow[2],
+      "Narrow table keeps its content width");
+    const auto wide = winmr::RenderMarkdown(
+      std::string("| # | Text |\n|---|---|\n| 1 | short |\n") +
+      "| 2 | " + [] { std::string s; for (int i = 0; i < 300; ++i) s += "lorem "; return s; }() + "|\n", 12000);
+    const auto wideEdges = edges(wide.rtf);
+    Check(wideEdges.size() == 6 && wideEdges[1] <= 11900 && wideEdges[1] > 11000 && wideEdges[0] < 1500,
+      "Long column fills the page, short one stays narrow");
+    Check(NativeText(reader, wide).find(L"lorem lorem") != std::wstring::npos, "Sized table renders");
+    const std::string longWord(80, 'x');
+    const auto crowded = edges(winmr::RenderMarkdown("| Status | A | B | C |\n|---|---|---|---|\n| ZERO | " +
+      longWord + " | " + longWord + " | " + longWord + " |\n", 12000).rtf);
+    Check(crowded.size() == 8 && crowded[0] >= 800 && crowded[3] <= 11900 && crowded[2] - crowded[1] == crowded[3] - crowded[2],
+      "Unbreakable words that don't fit squeeze only their own columns");
+    const auto clamped = winmr::RenderMarkdown("Body\n", 12000, winmr::Theme::AyuDark, 1000);
+    Check(clamped.rtf.find("\\fs60\\cf1") != std::string::npos, "Text size is clamped to 250 %");
+    // A place in the reader leads back to its line in the file, front matter
+    // and code blocks included, for Edit externally.
+    const std::string mapped = "---\ntitle: x\n---\n# Top\r\n\r\nFirst para\n\n```\ncode line\n```\n\n## \xe4\xb8\xad end\n";
+    const auto map = winmr::RenderMarkdown(mapped);
+    const auto lineOf = [&](std::wstring_view text) {
+      const auto at = map.text.find(text);
+      Check(at != std::wstring::npos, "Mapped text present");
+      return winmr::LocateSource(mapped, winmr::SourceOffset(map, mapped, static_cast<long>(at))).line;
+    };
+    Check(lineOf(L"title") == 2 && lineOf(L"Top") == 4 && lineOf(L"First") == 6 && lineOf(L"code line") == 9 &&
+      lineOf(L"\u4e2d end") == 12, "Reader position to source line");
+    const auto para = map.text.find(L"para");
+    Check(winmr::LocateSource(mapped, winmr::SourceOffset(map, mapped, static_cast<long>(para))).column == 7,
+      "Reader position to source column");
+    const auto place = winmr::LocateSource("a\r\nb\n\xe4\xb8\xad\xf0\x9f\x98\x80x", 12);
+    Check(place.line == 3 && place.column == 4 && place.richEditOffset == 7 && place.editOffset == 8,
+      "Source place counts line ends and UTF-16 units");
+    const auto hostile = winmr::RenderMarkdown("# {\\rtf1 injected}\n\n<script>alert(1)</script>\n");
+    const auto literal = NativeText(reader, hostile);
+    Check(literal.find(L"{\\rtf1 injected}") != std::wstring::npos, "RTF control injection escaped");
+    Check(literal.find(L"<script>") != std::wstring::npos, "HTML is displayed, never executed");
+    const auto entities = winmr::RenderMarkdown("&#x1F600; &copy; &#x110000;\n");
+    const auto decoded = NativeText(reader, entities);
+    Check(decoded.find(L"\xd83d\xde00") != std::wstring::npos, "Numeric entity");
+    Check(decoded.find(L"\u00a9") != std::wstring::npos, "Named entity");
+    Check(entities.text.find(L"\ufffd") != std::wstring::npos, "Invalid entity");
+    Check(winmr::ToUtf8(winmr::FromUtf8("Hello \xe4\xb8\xad\xe6\x96\x87")) == "Hello \xe4\xb8\xad\xe6\x96\x87",
+      "UTF-8 round trip");
+    const auto write = [&](const std::string& bytes) {
+      std::ofstream output(temporary, std::ios::binary);
+      output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    const auto read = [&](winmr::Encoding encoding = winmr::Encoding::Unknown) {
+      return winmr::ReadMarkdown(temporary, encoding);
+    };
+    write("\xef\xbb\xbf# UTF-8\n");
+    Check(read() == "# UTF-8\n", "UTF-8 BOM");
+    write(std::string("\xff\xfe#\0 \0", 6) + "\x2d\x4e");
+    Check(read() == "# \xe4\xb8\xad", "UTF-16 little endian");
+    write(std::string("\xfe\xff\0#\0 ", 6) + "\x4e\x2d");
+    Check(read() == "# \xe4\xb8\xad", "UTF-16 big endian");
+    write("# caf\xe9\n");
+    auto encoding = winmr::Encoding::Unknown;
+    const auto ansi = winmr::ReadMarkdown(temporary, encoding);
+    Check(ansi.starts_with("# caf") && encoding == winmr::Encoding::Ansi, "ANSI fallback opens the file");
+    if (GetACP() == 1252 || GetACP() == CP_UTF8) Check(ansi == "# caf\xc3\xa9\n", "Windows-1252 fallback");
+    if (GetACP() == 1252 || GetACP() == CP_UTF8) {
+      write("# \xd6\xd0\xce\xc4\r\n\xb5\xda\xd2\xbb\xd5\xc2\xa3\xac\xbf\xaa\xca\xbc\xa1\xa3\r\n");
+      encoding = winmr::Encoding::Unknown;
+      Check(winmr::ReadMarkdown(temporary, encoding) == "# 中文\r\n第一章，开始。\r\n" &&
+        encoding == winmr::Encoding::Gb18030, "GBK text decodes as GB18030");
+      write("Les caf\xe9s, l'\xe9l\xe8ve et la for\xeat\n");
+      encoding = winmr::Encoding::Unknown;
+      Check(winmr::ReadMarkdown(temporary, encoding) == "Les caf\xc3\xa9s, l'\xc3\xa9l\xc3\xa8ve et la for\xc3\xaat\n" &&
+        encoding == winmr::Encoding::Ansi, "Accented Windows-1252 text is not taken for GBK");
+    }
+    write("# caf\xe9");
+    Check(read().starts_with("# caf"), "ANSI file ending in a UTF-8 lead byte opens on first load");
+    write("# \xe4\xb8\xad\xe6\x96");
+    bool rejected = false;
+    try { read(winmr::Encoding::Utf8); } catch (const std::exception&) { rejected = true; }
+    Check(rejected, "UTF-8 file cut off mid-character is a partial write, not ANSI");
+    write("");
+    Check(read().empty(), "Empty file");
+    // Plain text books get headings from their chapter lines, line for line.
+    const auto book = winmr::AddChapterHeadings(
+      "风雪定陵\r\n\r\n目录\r\n1. 第一章 抉择\r\n2. 第二章 迷雾\r\n\r\n序言\r\n\u3000\u3000正文。\r\n"
+      "\u3000第一章 抉择\r\n第一章讲的是定陵。\r\n第二章　迷雾\r\n正文\r\n往事如烟（代跋）\r\n");
+    Check(book == "# 风雪定陵\r\n\r\n## 目录\r\n1. 第一章 抉择\r\n2. 第二章 迷雾\r\n\r\n## 序言\r\n\u3000\u3000正文。\r\n"
+      "## 第一章 抉择\r\n第一章讲的是定陵。\r\n## 第二章　迷雾\r\n正文\r\n## 往事如烟（代跋）\r\n", "Chinese chapter headings");
+    const auto parts = winmr::RenderMarkdown(winmr::AddChapterHeadings(
+      "A long first line that is a sentence rather than a title of the book.\n\nPart One\n\nChapter 1\nText.\n"
+      "Chapter 2 is mentioned here\n\nCHAPTER II. The Road\n\nChapter 3 was written later.\n"));
+    Check(parts.headings.size() == 3 && parts.headings[0].title == L"Part One" && parts.headings[0].level == 1 &&
+      parts.headings[1].title == L"Chapter 1" && parts.headings[1].level == 2 &&
+      parts.headings[2].title == L"CHAPTER II. The Road" && parts.headings[2].level == 2, "English chapter headings");
+    for (const auto* unchanged : {"# Notes\n\nChapter 1\n\nChapter 2\n", "Title\n\nChapter 1\n\nText.\n",
+      "```\nChapter 1\n\nChapter 2\n```\n"})
+      Check(winmr::AddChapterHeadings(unchanged) == unchanged, "Text kept as it is");
+    Check(winmr::IsPlainText(L"book.TXT") && !winmr::IsPlainText(L"book.md"), "Plain text detection");
+    Check(winmr::DecodeUrl(L"my%20notes%2Ecaf%C3%A9.md") == L"my notes.caf\u00e9.md", "URL escapes");
+    Check(winmr::DecodeUrl(L"100%.md") == L"100%.md", "Incomplete escape kept");
+    Check(winmr::DecodeUrl(L"bad%FF.md") == L"bad%FF.md", "Invalid UTF-8 escape kept");
+
+    // Emoji shortcodes become emoji in text, never inside code or in times.
+    const auto emoji = NativeText(reader, winmr::RenderMarkdown(
+      "Launch :rocket: at 10:30:00 and :not_an_emoji:, `:tada:`\n\n```\n:smile:\n```\n"));
+    Check(emoji.find(L"Launch \xd83d\xde80 at 10:30:00 and :not_an_emoji:, :tada:") != std::wstring::npos,
+      "Emoji shortcodes in text only");
+    Check(emoji.find(L":smile:") != std::wstring::npos, "No emoji in code blocks");
+
+    // Front matter is shown as a block, not read as a rule and a heading.
+    const auto front = winmr::RenderMarkdown("---\ntitle: Notes\ntags: [a, b]\n---\n# Body\n");
+    Check(front.headings.size() == 1 && front.headings[0].title == L"Body", "Front matter is not a heading");
+    const auto frontText = NativeText(reader, front);
+    Check(frontText.find(L"title: Notes") != std::wstring::npos && frontText.find(L"---") == std::wstring::npos,
+      "Front matter shown without its fences");
+    Check(frontText.compare(static_cast<size_t>(front.headings[0].sourcePosition), 4, L"Body") == 0,
+      "Heading position after front matter");
+
+    // Highlighting colours code without changing a character of it.
+    const std::string code = "int main() { return 0; } // done\n";
+    const auto highlighted = winmr::RenderMarkdown("```cpp\n" + code + "```\n");
+    Check(highlighted.rtf.find("\\cf15") != std::string::npos && highlighted.rtf.find("\\cf17") != std::string::npos,
+      "Keywords and comments coloured");
+    Check(NativeText(reader, highlighted).find(L"int main() { return 0; } // done") != std::wstring::npos,
+      "Highlighted code text unchanged");
+    for (const auto* language : {L"cpp", L"python", L"powershell", L"json", L"yaml", L"diff", L"html", L"sql", L"nope"}) {
+      const std::wstring sample = L"x = \"a\\\"b\" # c /* d */ <e f=\"g\"> 0x1F -- h\n+ i\n'j";
+      size_t total = 0;
+      for (const auto& span : winmr::Highlight(language, sample)) total += span.length;
+      Check(total == sample.size(), "Highlight spans cover the code exactly");
+    }
+
+    // A picture the source supplies is embedded; the image stays a link,
+    // labelled with the object character RichEdit stores for the picture.
+    const winmr::Picture png{"89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73"
+      "0000001149444154789c63f8cfc0c0f01f8c8018001df003fdd3d07d260000000049454e44ae426082", false, 2, 2};
+    const winmr::PictureSource source = [&](const std::wstring& target) {
+      return target == L"p.png" ? &png : nullptr;
+    };
+    const auto pictured = winmr::RenderMarkdown("Before ![pic](p.png) after ![gone](q.png)\n\n## End\n",
+      12000, winmr::Theme::AyuDark, 100, source);
+    Check(pictured.rtf.find("\\pngblip") != std::string::npos, "Picture embedded");
+    const auto picturedText = NativeText(reader, pictured);
+    Check(picturedText.find(L"Before \uFFFC after [Image: gone]") != std::wstring::npos, "Picture and missing picture");
+    Check(pictured.links.size() == 2, "Pictures stay links");
+    for (const auto& link : pictured.links) {
+      Check(picturedText.compare(static_cast<size_t>(link.sourceStart), link.label.size(), link.label) == 0,
+        "Predicted picture link position");
+    }
+    Check(picturedText.compare(static_cast<size_t>(pictured.headings[0].sourcePosition), 3, L"End") == 0,
+      "Heading position after a picture");
+    std::filesystem::remove(temporary);
+    std::cout << "PASS: native RTF tables, Markdown formatting, headings, links, Unicode, and escaping\n";
+  } catch (const std::exception& error) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    std::cerr << "FAIL: " << error.what() << "\n";
+    DestroyWindow(reader);
+    FreeLibrary(module);
+    return 1;
+  }
+  DestroyWindow(reader);
+  FreeLibrary(module);
+  return 0;
+}

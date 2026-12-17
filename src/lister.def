@@ -1,0 +1,12 @@
+; WinMR.wlx64 - Total Commander Lister plugin exports (see lister.cpp)
+EXPORTS
+  ListLoad
+  ListLoadW
+  ListLoadNext
+  ListLoadNextW
+  ListCloseWindow
+  ListGetDetectString
+  ListSearchText
+  ListSearchTextW
+  ListSendCommand
+  ListSetDefaultParams

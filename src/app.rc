@@ -1,0 +1,52 @@
+/************************************************************************
+ *
+ *  WinMR - Resources
+ *
+ *  FILE:      app.rc
+ *
+ *  PURPOSE:   Application icon, About dialog and version information.
+ *
+ *  Update:    2026.11 Created for WinMR
+ *
+ ************************************************************************/
+
+#include <windows.h>
+#include "resource.h"
+#include "version.h"
+
+IDI_WINMR ICON "winmr.ico"
+
+IDD_ABOUTBOX DIALOGEX 22, 17, 230, 140
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "About WinMR"
+FONT 9, "Segoe UI"
+BEGIN
+  DEFPUSHBUTTON "OK", IDOK, 90, 118, 50, 16
+  ICON IDI_WINMR, IDC_APP_ICON, 15, 20, 20, 20
+  LTEXT "WinMR", IDC_APP_TITLE, 55, 14, 150, 16
+  LTEXT "Multi-Reader for Windows", IDC_APP_DESCRIPTION, 55, 30, 165, 16
+  LTEXT "", IDC_VERSION_TEXT, 55, 46, 150, 16
+  LTEXT "Copyright 2026 Tian Wang", IDC_COPYRIGHT_TEXT, 55, 62, 160, 16
+  LTEXT "Tian Wang @ Bellevue WA, USA", IDC_AUTHOR_TEXT, 55, 88, 165, 16
+END
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION WINMR_VERSION_MAJOR,WINMR_VERSION_MINOR,WINMR_VERSION_PATCH,0
+ PRODUCTVERSION WINMR_VERSION_MAJOR,WINMR_VERSION_MINOR,WINMR_VERSION_PATCH,0
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "WinMR - Multi-Reader for Windows\0"
+      VALUE "ProductName", "WinMR\0"
+      VALUE "FileVersion", WINMR_VERSION_STRING "\0"
+      VALUE "ProductVersion", WINMR_VERSION_STRING "\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

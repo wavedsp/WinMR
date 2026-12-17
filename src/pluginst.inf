@@ -1,0 +1,5 @@
+[plugininstall]
+description=WinMR - Markdown viewer with a contents sidebar
+type=wlx
+file=WinMR.wlx
+defaultdir=WinMR
