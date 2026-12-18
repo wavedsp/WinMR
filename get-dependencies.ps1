@@ -1,6 +1,8 @@
 param()
 # Provides the native sources in git-ignored folders: native\md4c (Markdown parser),
-# native\pdfio (PDF bookmarks) and native\zlib (used by PDFio). Each archive comes
+# native\pdfio (PDF bookmarks), native\zlib (used by PDFio) and native\cedict (the
+# CC-CEDICT dictionary for the translation popup, with jieba's word counts that
+# rank its English lookups). Each archive or file comes
 # from the download cache, the WAVEDSP_DEPS_MIRROR folder or its pinned URL (all
 # checked against the SHA-256 in native-dependencies.json). If a pinned archive has
 # disappeared upstream, the newest upstream version is used with a warning, and if
@@ -63,3 +65,44 @@ $zlib = Get-Dependency -Name 'zlib' -Entry $lock.zlib -Cache $cache -FileName { 
     Get-GitHubReleaseAsset 'madler/zlib' '^zlib-[\d.]+\.tar\.gz$'
 }
 Install-Source 'zlib' $zlib @('inflate.c', 'zlib.h', 'LICENSE')
+
+# CC-CEDICT, the Chinese-English dictionary of the translation popup. MDBG
+# publishes one URL whose file is replaced daily, so the pinned file usually
+# comes from the cache or the mirror; the fallback takes today's file.
+$cedict = Get-Dependency -Name 'cedict' -Entry $lock.cedict -Cache $cache -FileName { param($v) "cedict-$v.zip" } -Latest {
+    [pscustomobject]@{ Version = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd'); Url = $lock.cedict.url }
+}
+$cedictTarget = Join-Path $PSScriptRoot 'native\cedict'
+$cedictStamp = Join-Path $cedictTarget 'dependency.stamp'
+$cedictStampText = "cedict $($cedict.Version) $($cedict.Sha256)"
+if ((Test-Path -LiteralPath (Join-Path $cedictTarget 'cedict_ts.u8')) -and (Test-Path -LiteralPath $cedictStamp) -and
+    ((Get-Content -LiteralPath $cedictStamp -Raw).Trim() -eq $cedictStampText)) {
+    Write-Output "cedict $($cedict.Version) is ready."
+}
+else {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($cedict.Path)
+    try {
+        $entry = $zip.Entries | Where-Object Name -eq 'cedict_ts.u8' | Select-Object -First 1
+        if (-not $entry) { throw "The cedict $($cedict.Version) archive has no cedict_ts.u8." }
+        [IO.Directory]::CreateDirectory($cedictTarget) | Out-Null
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $cedictTarget 'cedict_ts.u8'), $true)
+    }
+    finally { $zip.Dispose() }
+    [IO.File]::WriteAllText($cedictStamp, $cedictStampText)
+    $note = if ($cedict.Pinned) { 'Verified' } else { 'Prepared (not pinned, see the warning above)' }
+    Write-Output "$note cedict $($cedict.Version)."
+}
+
+# jieba's dict.txt: Chinese word counts that rank the popup's English lookups.
+# The pinned URL names a commit, so it does not change.
+$jieba = Get-Dependency -Name 'jieba' -Entry $lock.jieba -Cache $cache -FileName { param($v) "jieba-dict-$v.txt" }
+$jiebaTarget = Join-Path $cedictTarget 'jieba_dict.txt'
+if ((Test-Path -LiteralPath $jiebaTarget) -and (Test-Sha256 $jiebaTarget $jieba.Sha256)) {
+    Write-Output "jieba $($jieba.Version.Substring(0, 7)) is ready."
+}
+else {
+    [IO.Directory]::CreateDirectory($cedictTarget) | Out-Null
+    Copy-Item -LiteralPath $jieba.Path -Destination $jiebaTarget -Force
+    Write-Output "Verified jieba $($jieba.Version.Substring(0, 7))."
+}

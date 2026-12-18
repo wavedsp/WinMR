@@ -22,5 +22,21 @@
     "source": "https://github.com/madler/zlib/tree/v1.3.2",
     "license": "Zlib",
     "purpose": "Flate decompression used by PDFio; its C sources are compiled into WinMR.exe."
+  },
+  "cedict": {
+    "version": "2026-12-17",
+    "url": "https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.zip",
+    "sha256": "f820ae2932c5cfe9f07ec7b135a8473f81df903ecfdc9ad5d4e5230043a7289b",
+    "source": "https://www.mdbg.net/chinese/dictionary?page=cc-cedict",
+    "license": "CC-BY-SA-4.0",
+    "purpose": "CC-CEDICT Chinese-English dictionary; cedict_ts.u8 is copied next to WinMR.exe for the translation popup."
+  },
+  "jieba": {
+    "version": "dafc73425e618c1a0d562f84362b46bedf579bdb",
+    "url": "https://raw.githubusercontent.com/fxsjy/jieba/dafc73425e618c1a0d562f84362b46bedf579bdb/jieba/dict.txt",
+    "sha256": "7197C3211DDD98962B036CDF40324D1EA2BFAA12BD028E68FAA70111A88E12A8",
+    "source": "https://github.com/fxsjy/jieba/blob/dafc73425e618c1a0d562f84362b46bedf579bdb/jieba/dict.txt",
+    "license": "MIT",
+    "purpose": "Chinese word counts (jieba's dict.txt); copied as jieba_dict.txt next to WinMR.exe to rank the translation popup's English lookups."
   }
 }

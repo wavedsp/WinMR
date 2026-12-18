@@ -24,6 +24,7 @@
  ************************************************************************/
 
 #include "document.h"
+#include "dictionary.h"
 #include "epub.h"
 #include "helpwindow.h"
 #include "pdfengine.h"
@@ -31,6 +32,7 @@
 #include "pictures.h"
 #include "reader.h"
 #include "resource.h"
+#include "translatepopup.h"
 #include "version.h"
 
 #include <windows.h>
@@ -81,10 +83,15 @@ constexpr UINT SmokeTimer = 3;
 // Applies the text size once a slider drag pauses, so a large document is
 // not rendered again for every pixel the mouse moves.
 constexpr UINT ScaleTimer = 4;
+// The mouse resting on a word for TranslateTimer shows its translation;
+// PopupTimer then watches for the mouse leaving it.
+constexpr UINT TranslateTimer = 5;
+constexpr UINT PopupTimer = 6;
 constexpr UINT ScrollMessage = WM_APP + 1;   // sync the sidebar after RichEdit has scrolled
 constexpr UINT OpenMessage = WM_APP + 2;     // open files handed over by a second launch
 constexpr UINT WarnMessage = WM_APP + 3;     // report refused files once the window is up
 constexpr UINT PdfMessage = WM_APP + 4;      // the PDF view's page, zoom or load state changed
+constexpr UINT DictionaryMessage = WM_APP + 5;   // the dictionary finished loading
 
 // Toolbar and keyboard commands
 constexpr int OpenCommand = 100;
@@ -113,6 +120,11 @@ constexpr int HelpCommand = 120;
 // The contents menu (right-click on the sidebar)
 constexpr int ExpandAllCommand = 121;
 constexpr int CollapseAllCommand = 122;
+// The reader menu (right-click on the text)
+constexpr int TranslateCommand = 123;
+constexpr int HoverTranslateCommand = 124;
+constexpr int CopyCommand = 125;
+constexpr int SelectAllCommand = 126;
 constexpr int ScaleStep = 10;      // percent per key press, wheel notch or "A" click
 constexpr int TextScaleTip = 1000; // tooltip id; the tab tools count up from 1
 
@@ -570,6 +582,20 @@ public:
   POINT pressedAt{};
   bool draggingTab = false;
   int menuTab = -1;                // the tab last right-clicked, for the tab menu commands
+  // CC-CEDICT, loaded on a worker thread the first time a translation may
+  // be wanted; `loaded` and `loadError` belong to that thread until it is joined.
+  enum class DictionaryState { Idle, Loading, Ready, Missing } dictionaryState = DictionaryState::Idle;
+  std::unique_ptr<winmr::dictionary::Dictionary> dictionary;
+  std::unique_ptr<winmr::dictionary::Dictionary> loaded;
+  std::string loadError;
+  std::thread dictionaryLoader;
+  winmr::TranslationPopup popup;
+  bool hoverTranslate = true;      // show translations when the mouse rests on a word
+  bool popupPinned = false;        // opened from the menu: stays until a click, key or scroll
+  LONG popupStart = 0;             // the reader characters the popup is about
+  LONG popupEnd = 0;
+  int popupMisses = 0;             // PopupTimer ticks with the mouse off those characters
+  POINT lastMouse{-1, -1};         // reader client coordinates of the last WM_MOUSEMOVE
   std::wstring status;
   Clock::time_point started;
   double startupMs = 0;            // launch to first frame on screen
@@ -579,6 +605,7 @@ public:
     : options(std::move(initialOptions)), state(ProfilePath(options)), started(start) {}
 
   ~App() {
+    if (dictionaryLoader.joinable()) dictionaryLoader.join();
     if (font) DeleteObject(font);
     if (smallFont) DeleteObject(smallFont);
     if (tocFont) DeleteObject(tocFont);
@@ -633,6 +660,7 @@ public:
     write(L"TocVisible", tocVisible ? L"1" : L"0");
     write(L"Theme", colors->dark ? L"dark" : L"light");
     write(L"TextScale", std::to_wstring(textScale));
+    write(L"HoverTranslate", hoverTranslate ? L"1" : L"0");
     for (size_t i = 0; i < tabs.size(); ++i) {
       const auto suffix = std::to_wstring(i);
       write(L"File" + suffix, tabs[i].path.wstring());
@@ -677,6 +705,7 @@ public:
     tocVisible = ReadNumber(L"TocVisible", 1) != 0;
     colors = ReadSetting(L"Theme") == L"light" ? &AyuLight : &AyuDark;
     textScale = shownScale = SnapScale(ReadNumber(L"TextScale", 100));
+    hoverTranslate = ReadNumber(L"HoverTranslate", 1) != 0;
     if (options.smoke) return;
     // Older versions allowed 100 tabs; files beyond MaxTabs are reported.
     const int count = std::clamp(ReadNumber(L"Count", 0), 0, 100);
@@ -1006,6 +1035,7 @@ public:
   // Colours for the chosen palette. The painted chrome picks them up on its
   // next paint; documents are re-rendered by the caller.
   void ApplyTheme() {
+    HidePopup();
     const BOOL dark = colors->dark;
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     const wchar_t* visualStyle = colors->dark ? L"DarkMode_Explorer" : L"Explorer";
@@ -1053,6 +1083,7 @@ public:
   // optional find bar 36, then the sidebar and reader, then the status
   // line 25 (96 dpi pixels). A PDF takes the place of the reader.
   void Layout() {
+    HidePopup();
     const auto rect = Client();
     layoutRows = TabRows();
     const bool pdf = PdfActive();
@@ -1272,6 +1303,7 @@ public:
   // ===================== Document display =======================
 
   void Welcome() {
+    HidePopup();
     SyncTabRows();
     if (!pdfView.Path().empty()) pdfView.Close();
     if (pdfShown) Layout();
@@ -1498,6 +1530,7 @@ public:
   void LoadCurrent(bool reload = false) {
     auto* tab = Current();
     if (!tab) return;
+    HidePopup();
     SyncTabRows();
     SetWindowTextW(window, (tab->path.filename().wstring() + L" - WinMR").c_str());
     if (tab->pdf != pdfShown) Layout();
@@ -1691,6 +1724,309 @@ public:
     DestroyMenu(menu);
   }
 
+  // ===================== Translation =======================
+
+  // CC-CEDICT is read the first time the mouse moves over the text (about
+  // a second for its 120,000 entries), on a worker thread so the reader
+  // never waits for it. Without the file next to WinMR.exe translation is
+  // simply not offered.
+  static std::filesystem::path DictionaryPath() {
+    std::wstring module(MAX_PATH, L'\0');
+    DWORD length = 0;
+    while ((length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()))) == module.size())
+      module.resize(module.size() * 2);
+    module.resize(length);
+    return std::filesystem::path(module).parent_path() / winmr::dictionary::FileName;
+  }
+
+  void StartDictionary() {
+    if (dictionaryState != DictionaryState::Idle) return;
+    const auto path = DictionaryPath();
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)) {
+      dictionaryState = DictionaryState::Missing;
+      return;
+    }
+    dictionaryState = DictionaryState::Loading;
+    const HWND target = window;
+    dictionaryLoader = std::thread([this, path, target] {
+      try {
+        loaded = winmr::dictionary::Dictionary::Load(path);
+      } catch (const std::exception& failure) {
+        loadError = failure.what();
+      } catch (...) {
+        loadError = "unknown error";
+      }
+      PostMessageW(target, DictionaryMessage, 0, 0);
+    });
+  }
+
+  void FinishDictionary() {
+    if (!dictionaryLoader.joinable()) return;
+    dictionaryLoader.join();
+    if (loaded) {
+      dictionary = std::move(loaded);
+      dictionaryState = DictionaryState::Ready;
+    } else {
+      dictionaryState = DictionaryState::Missing;
+      std::wstring reason;
+      try { reason = winmr::FromUtf8(loadError); } catch (const std::exception&) { reason = L"invalid text"; }
+      status = L"The dictionary could not be read: " + reason;
+      InvalidateRect(window, nullptr, FALSE);
+    }
+  }
+
+  // For the menu and the smoke test, which need the answer now.
+  void WaitDictionary() {
+    StartDictionary();
+    FinishDictionary();
+  }
+
+  void HidePopup() {
+    if (window) {
+      KillTimer(window, TranslateTimer);
+      KillTimer(window, PopupTimer);
+    }
+    popup.Hide();
+    popupPinned = false;
+  }
+
+  LONG ReaderLength() const {
+    GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+    return static_cast<LONG>(SendMessageW(reader, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&length), 0));
+  }
+
+  std::wstring ReaderRange(LONG start, LONG end) const {
+    if (end <= start) return {};
+    std::wstring text(static_cast<size_t>(end - start) + 1, L'\0');
+    TEXTRANGEW range{{start, end}, text.data()};
+    const auto copied = SendMessageW(reader, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    text.resize(static_cast<size_t>(std::max<LRESULT>(copied, 0)));
+    return text;
+  }
+
+  POINT CharPosition(LONG index) const {
+    POINTL point{};
+    SendMessageW(reader, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&point), index);
+    return {point.x, point.y};
+  }
+
+  // The bottom of the line holding `index`: the top of the next line, or
+  // for the last line an estimate from the text size.
+  LONG LineBottom(LONG index) const {
+    const auto top = CharPosition(index).y;
+    const auto line = SendMessageW(reader, EM_EXLINEFROMCHAR, 0, index);
+    const auto next = SendMessageW(reader, EM_LINEINDEX, line + 1, 0);
+    if (next > index) {
+      const auto bottom = CharPosition(static_cast<LONG>(next)).y;
+      if (bottom > top) return bottom;
+    }
+    return top + Px(MulDiv(24, textScale, 100));
+  }
+
+  // The character under `point` (reader client coordinates), or -1 when
+  // the point is beside the text, between lines or past a line's end;
+  // EM_CHARFROMPOS alone always answers with the nearest character.
+  LONG CharAt(POINT point) const {
+    POINTL at{point.x, point.y};
+    const auto index = static_cast<LONG>(SendMessageW(reader, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&at)));
+    const auto length = ReaderLength();
+    for (const LONG candidate : {index, index - 1}) {
+      if (candidate < 0 || candidate >= length) continue;
+      const auto start = CharPosition(candidate);
+      const auto end = CharPosition(candidate + 1);
+      if (point.y < start.y || point.y >= LineBottom(candidate)) continue;
+      const LONG right = end.y == start.y && end.x > start.x ? end.x : start.x + Px(MulDiv(16, textScale, 100));
+      if (point.x >= start.x && point.x < right) return candidate;
+    }
+    return -1;
+  }
+
+  // The screen rectangle of characters [start, end): their box on one
+  // line, the width of the reader when they span lines.
+  RECT RangeRect(LONG start, LONG end) const {
+    const auto first = CharPosition(start);
+    const auto last = CharPosition(end - 1);
+    const auto after = CharPosition(end);
+    RECT rect{first.x, first.y, 0, LineBottom(end - 1)};
+    if (last.y == first.y) {
+      rect.right = after.y == last.y && after.x > last.x ? after.x : last.x + Px(MulDiv(16, textScale, 100));
+    } else {
+      RECT client{};
+      GetClientRect(reader, &client);
+      rect.left = client.left;
+      rect.right = client.right;
+    }
+    MapWindowPoints(reader, nullptr, reinterpret_cast<POINT*>(&rect), 2);
+    return rect;
+  }
+
+  struct ReaderTranslation {
+    winmr::dictionary::Translation translation;
+    LONG start = 0;                // the reader characters it covers
+    LONG end = 0;
+    std::wstring note;
+  };
+
+  // The translation of the selection or the word at `index`. A hover
+  // (`hover`) translates an English word by itself, but Chinese only when
+  // it is selected: Chinese has no spaces, so the word under the mouse is a
+  // guess, while a selection says what is meant. Empty `words` for nothing.
+  ReaderTranslation TranslateIndex(LONG index, bool hover) {
+    ReaderTranslation result;
+    if (!dictionary || index < 0) return result;
+    CHARRANGE selection{};
+    SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    if (selection.cpMin < selection.cpMax && index >= selection.cpMin && index < selection.cpMax) {
+      constexpr LONG MaxSelection = 200;
+      if (selection.cpMax - selection.cpMin > MaxSelection) {
+        result.note = L"The selection is too long to translate.";
+        return result;
+      }
+      const auto text = ReaderRange(selection.cpMin, selection.cpMax);
+      result.translation = winmr::dictionary::TranslateText(*dictionary, text, 12);
+      result.start = selection.cpMin;
+      result.end = selection.cpMax;
+      if (result.translation.words.empty()) result.note = L"Not found in the dictionary.";
+      return result;
+    }
+    constexpr LONG Around = 64;
+    const LONG from = std::max<LONG>(0, index - Around);
+    const auto text = ReaderRange(from, std::min(ReaderLength(), index + Around));
+    const auto position = static_cast<size_t>(index - from);
+    if (position >= text.size()) return result;
+    const auto target = winmr::dictionary::WordAt(text, position);
+    if (!target.length || (hover && target.chinese)) return result;
+    result.translation = winmr::dictionary::TranslateAt(*dictionary, text, position, hover ? 4 : 8);
+    if (result.translation.words.empty()) return result;
+    result.start = from + static_cast<LONG>(result.translation.start);
+    result.end = result.start + static_cast<LONG>(result.translation.length);
+    if (!result.translation.chinese) {
+      const auto word = text.substr(result.translation.start, result.translation.length);
+      if (CompareStringOrdinal(word.data(), static_cast<int>(word.size()), result.translation.query.data(),
+            static_cast<int>(result.translation.query.size()), TRUE) != CSTR_EQUAL)
+        result.note = word + L" \x2192 " + result.translation.query;
+    }
+    return result;
+  }
+
+  void ShowTranslation(const ReaderTranslation& found, bool pinned) {
+    if (found.translation.words.empty() && found.note.empty()) return;
+    popup.Show(window, found.translation, found.note, RangeRect(found.start, std::max(found.end, found.start + 1)),
+      *colors, dpi);
+    popupStart = found.start;
+    popupEnd = std::max(found.end, found.start + 1);
+    popupPinned = pinned;
+    popupMisses = 0;
+    if (!pinned) SetTimer(window, PopupTimer, 100, nullptr);
+  }
+
+  // The reader saw the mouse move: a translation follows if it rests.
+  void ReaderMouseMove(WPARAM keys, POINT point) {
+    if (point.x == lastMouse.x && point.y == lastMouse.y) return;   // RichEdit repeats moves
+    lastMouse = point;
+    if (!hoverTranslate || (keys & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) || !Current()) {
+      KillTimer(window, TranslateTimer);
+      return;
+    }
+    StartDictionary();
+    if (dictionaryState == DictionaryState::Missing) return;
+    UINT rest = 0;
+    SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &rest, 0);
+    SetTimer(window, TranslateTimer, std::max<UINT>(rest, 500), nullptr);
+  }
+
+  // TranslateTimer: the mouse has rested on the text.
+  void Hover() {
+    KillTimer(window, TranslateTimer);
+    if (dictionaryState == DictionaryState::Loading) {
+      SetTimer(window, TranslateTimer, 200, nullptr);   // ask again once it is read
+      return;
+    }
+    if (!hoverTranslate || !dictionary || GetForegroundWindow() != window || !IsWindowVisible(reader)) return;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    if (WindowFromPoint(cursor) != reader) return;
+    ScreenToClient(reader, &cursor);
+    const auto index = CharAt(cursor);
+    if (index < 0) return;
+    if (popup.Visible() && index >= popupStart && index < popupEnd) return;   // already shown
+    const auto found = TranslateIndex(index, true);
+    if (found.translation.words.empty() && found.end <= found.start) return;
+    ShowTranslation(found, false);
+  }
+
+  // PopupTimer: a hover translation closes once the mouse leaves its word
+  // for a moment (three ticks, so crossing a gap between letters is fine).
+  void WatchPopup() {
+    if (!popup.Visible() || popupPinned) {
+      KillTimer(window, PopupTimer);
+      return;
+    }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    RECT word = RangeRect(popupStart, popupEnd);
+    InflateRect(&word, Px(4), Px(4));
+    const bool over = PtInRect(&word, cursor) && WindowFromPoint(cursor) == reader;
+    popupMisses = over ? 0 : popupMisses + 1;
+    if (popupMisses >= 3) HidePopup();
+  }
+
+  // Right-click on the text: Translate, Copy, Select All and the hover
+  // switch. `point` is in screen coordinates, -1, -1 from the keyboard.
+  void ReaderMenu(POINT point) {
+    HidePopup();
+    CHARRANGE selection{};
+    SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    LONG index = -1;
+    if (point.x == -1 && point.y == -1) {
+      index = selection.cpMin;
+      auto at = CharPosition(index);
+      at.y = LineBottom(index);
+      ClientToScreen(reader, &at);
+      point = at;
+    } else {
+      POINT client = point;
+      ScreenToClient(reader, &client);
+      index = CharAt(client);
+    }
+    WaitDictionary();
+    const auto found = Current() ? TranslateIndex(index, false) : ReaderTranslation{};
+    std::wstring label = L"&Translate";
+    if (!dictionary) label += L" (no dictionary)";
+    else if (!found.translation.words.empty()) {
+      auto shown = found.translation.chinese ? found.translation.query : ReaderRange(found.start, found.end);
+      std::replace_if(shown.begin(), shown.end(), [](wchar_t c) { return c < L' '; }, L' ');
+      if (shown.size() > 24) shown = shown.substr(0, 23) + L"\x2026";
+      std::wstring escaped;
+      for (const auto c : shown) escaped += c == L'&' ? std::wstring(L"&&") : std::wstring(1, c);
+      label += L" \x201c" + escaped + L"\x201d";
+    }
+    const HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (found.translation.words.empty() ? MF_GRAYED : 0), TranslateCommand, label.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (selection.cpMin < selection.cpMax ? 0 : MF_GRAYED), CopyCommand, L"&Copy\tCtrl+C");
+    AppendMenuW(menu, MF_STRING, SelectAllCommand, L"Select &All\tCtrl+A");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (hoverTranslate ? MF_CHECKED : 0) | (dictionary ? 0 : MF_GRAYED),
+      HoverTranslateCommand, L"Translate on &Hover");
+    SetForegroundWindow(window);
+    const auto chosen = static_cast<int>(TrackPopupMenu(menu,
+      TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, 0, window, nullptr));
+    DestroyMenu(menu);
+    switch (chosen) {
+      case TranslateCommand: ShowTranslation(found, true); break;
+      case CopyCommand: SendMessageW(reader, WM_COPY, 0, 0); break;
+      case SelectAllCommand: SendMessageW(reader, EM_SETSEL, 0, -1); break;
+      case HoverTranslateCommand:
+        hoverTranslate = !hoverTranslate;
+        Save();
+        break;
+      default: break;
+    }
+  }
+
   // The tree view has no horizontal scroll (TVS_NOHSCROLL) and would cut a
   // long title off at the edge mid-letter. Titles are fitted here instead,
   // ending in an ellipsis; the full title is the item's tooltip.
@@ -2264,6 +2600,16 @@ public:
       L"- Of the publisher's styles only fonts installed on this PC are used, such as quotes in KaiTi; the body "
       L"font, sizes and colours stay the reader's. Fixed-layout pages are not applied, and Edit externally is muted. "
       L"Books protected by DRM cannot be shown.\n"
+      L"## Translation\n"
+      L"- Chinese and English words in Markdown, text and EPUB files can be looked up in the CC-CEDICT "
+      L"dictionary that comes with WinMR.\n"
+      L"- English: rest the mouse on a word for a moment to see its Chinese. Plain word forms are found too "
+      L"(eating, books, tried).\n"
+      L"- Chinese: select a word or phrase, then rest the mouse on the selection to see its pinyin and meanings. "
+      L"Chinese has no spaces between words, so WinMR does not guess the word under the mouse by itself.\n"
+      L"- Right-click the text for **Translate** (the selection, or the word under the mouse, Chinese included), "
+      L"**Copy**, **Select All** and **Translate on Hover**, which turns the hover translation on or off.\n"
+      L"- The translation closes when the mouse leaves the word, or with a click, a key or Esc.\n"
       L"## Toolbar\n"
       L"Open\tOpen one or more Markdown, PDF or EPUB files\n"
       L"Find\tShow the find bar\n"
@@ -2291,7 +2637,7 @@ public:
       L"### Reading\n"
       L"Ctrl+F\tFind\n"
       L"F3 / Shift+F3\tFind next or previous\n"
-      L"Esc\tClose the find bar\n"
+      L"Esc\tClose the find bar or the translation\n"
       L"Ctrl+B\tShow or hide the contents\n"
       L"F6\tMove between the contents and the document\n"
       L"Ctrl+T\tSwitch between Ayu Dark and Ayu Light\n"
@@ -2302,7 +2648,8 @@ public:
       L"### Help\n"
       L"F1\tThis page\n"
       L"## Settings\n"
-      L"Open tabs, reading positions, the window, the sidebar, the theme and the text size are kept in "
+      L"Open tabs, reading positions, the window, the sidebar, the theme, the text size and Translate on Hover "
+      L"are kept in "
       L"%USERPROFILE%\\.winmr\\settings.ini.\n";
     const wavedsp::HelpTheme theme{colors->background, colors->foreground, colors->title, colors->accent,
       colors->muted, colors->surface, colors->dark};
@@ -2338,6 +2685,7 @@ public:
     if (key == VK_F3) { Find(shift); return true; }
     if (key == VK_F1) { Command(HelpCommand); return true; }
     if (key == VK_F5) { Command(ReloadCommand); return true; }
+    if (popup.Visible() && key == VK_ESCAPE) { HidePopup(); return true; }
     if (FindShown() && key == VK_ESCAPE) { Command(HideFindCommand); return true; }
     if (message.hwnd == search && key == VK_RETURN) { Find(shift); return true; }
     if (key == VK_F6) {
@@ -2715,9 +3063,53 @@ public:
     }
     report << "PASS\nheadings=" << tab->document.headings.size()
       << "\ncharacters=" << text.size() << "\nstartup_ms=" << startupMs
-      << "\nsidebar_resize=pass\ntoc_navigation=pass\nsearch=pass\nduplicate_tabs=pass\n" << book.str();
+      << "\nsidebar_resize=pass\ntoc_navigation=pass\nsearch=pass\nduplicate_tabs=pass\n" << book.str()
+      << SmokeTranslation(text);
     POINT top{};
     SendMessageW(reader, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&top));
+  }
+
+  // With the dictionary next to WinMR.exe: the first English word that has
+  // a translation shows it on hover; a Chinese character does not until it
+  // is selected. `text` is the reader's text.
+  std::string SmokeTranslation(const std::wstring& text) {
+    if (!std::filesystem::exists(DictionaryPath())) return "translation=skipped\n";
+    WaitDictionary();
+    if (!dictionary) throw std::runtime_error("The dictionary did not load.");
+    std::ostringstream result;
+    result << "dictionary_entries=" << dictionary->Size() << "\n";
+    const auto hovered = [&](LONG index) {
+      HidePopup();
+      ShowTranslation(TranslateIndex(index, true), false);
+      return popup.Visible();
+    };
+    SendMessageW(reader, EM_SETSEL, 0, 0);
+    bool english = false;
+    for (size_t i = 0; i < text.size() && !english; ++i) {
+      if (!iswalpha(text[i]) || text[i] > 0x7f || (i > 0 && iswalpha(text[i - 1]))) continue;
+      const auto found = TranslateIndex(static_cast<LONG>(i), true);
+      if (found.translation.words.empty()) continue;
+      if (!hovered(static_cast<LONG>(i))) throw std::runtime_error("Hovering an English word showed no translation.");
+      result << "translation_english=" << winmr::ToUtf8(found.translation.query) << " "
+        << winmr::ToUtf8(found.translation.words.front().headword) << "\n";
+      english = true;
+    }
+    const auto han = std::find_if(text.begin(), text.end(), [](wchar_t c) { return winmr::dictionary::IsHan(c); });
+    if (han != text.end()) {
+      const auto at = static_cast<LONG>(han - text.begin());
+      if (hovered(at)) throw std::runtime_error("Hovering unselected Chinese showed a translation.");
+      if (TranslateIndex(at, false).translation.words.empty())
+        throw std::runtime_error("Translate on the menu found nothing for Chinese.");
+      LONG end = at;
+      while (end < static_cast<LONG>(text.size()) && end - at < 4 && winmr::dictionary::IsHan(text[static_cast<size_t>(end)])) ++end;
+      SendMessageW(reader, EM_SETSEL, at, end);
+      if (!hovered(at)) throw std::runtime_error("Hovering selected Chinese showed no translation.");
+      result << "translation_chinese=" << winmr::ToUtf8(text.substr(static_cast<size_t>(at), static_cast<size_t>(end - at))) << "\n";
+      SendMessageW(reader, EM_SETSEL, 0, 0);
+    }
+    HidePopup();
+    result << "translation=pass\n";
+    return result.str();
   }
 
   // A PDF tab: waits (returning false) until the pages in view are drawn,
@@ -2793,6 +3185,15 @@ public:
     if (message == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL)) {
       app.WheelScale(GET_WHEEL_DELTA_WPARAM(wParam));
       return 0;
+    }
+    switch (message) {
+      case WM_MOUSEMOVE: app.ReaderMouseMove(wParam, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}); break;
+      case WM_CONTEXTMENU: app.ReaderMenu({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}); return 0;
+      case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+      case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_VSCROLL: case WM_HSCROLL: case WM_KEYDOWN:
+        if (app.popup.Visible() || message != WM_KEYDOWN) app.HidePopup();
+        break;
+      default: break;
     }
     const auto result = DefSubclassProc(control, message, wParam, lParam);
     if (message == WM_MOUSEWHEEL || message == WM_VSCROLL || message == WM_KEYUP) {
@@ -2903,7 +3304,13 @@ public:
             if (app->Current()) { app->CaptureScroll(); app->LoadCurrent(); }
           } else if (wParam == SmokeTimer) app->Smoke();
           else if (wParam == ScaleTimer) app->SetTextScale(app->shownScale);
+          else if (wParam == TranslateTimer) app->Hover();
+          else if (wParam == PopupTimer) app->WatchPopup();
           return 0;
+        case DictionaryMessage: app->FinishDictionary(); return 0;
+        case WM_ACTIVATEAPP:
+          if (!wParam) app->HidePopup();
+          break;
         case ScrollMessage: app->FollowScroll(); return 0;
         case OpenMessage: app->OpenIncoming(); return 0;
         case WarnMessage: app->WarnRefused(); return 0;

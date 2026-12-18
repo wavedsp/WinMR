@@ -14,6 +14,31 @@ executable, so no extra DLL is needed.
 
 ## Features
 
+- Chinese ⇄ English translation: Markdown, text and EPUB tabs look words up
+  in CC-CEDICT (about 125 000 entries), shipped next to `WinMR.exe` as
+  `cedict_ts.u8`. Rest the mouse on an English word for a moment and a
+  popup shows its Chinese words (simplified, even for traditional text) with
+  pinyin and meanings, most common first;
+  inflected forms (`eating`, `books`, `tried`) are looked up as their base
+  word, noted as `eating → eat`. Chinese has no spaces, so it is never
+  guessed from the mouse alone: select a word or phrase, then rest the mouse
+  on the selection. A one-word selection shows all its readings (行 xíng,
+  háng), a longer one is split into dictionary words, longest match first,
+  each with its main reading. Right-clicking the text offers Translate (the
+  selection, or the word under the mouse, Chinese included: the longest
+  dictionary word starting there), Copy, Select All and Translate on Hover,
+  which turns the hover popup off or on (`HoverTranslate` in settings.ini).
+  The popup never takes the focus; it closes when the mouse leaves the word,
+  on a click, scroll or key, or with Esc. The dictionary is read on a worker
+  thread the first time the mouse moves over the text (about half a second).
+  CC-CEDICT has no word frequencies, so English results are ranked by the
+  word counts of jieba's dictionary (`jieba_dict.txt`, next to `cedict_ts.u8`)
+  together with whole-sense matches and sense order, with no surnames or
+  archaic senses first. A word used both ways keeps its second kind in second
+  place: `look` shows 看 (to look at), then 模样 (appearance). Without
+  `jieba_dict.txt` the ranking falls back to guessing from common characters;
+  without `cedict_ts.u8` translation is simply not offered. PDFs and the
+  Lister plugin are not translated
 - PDF viewing: `.pdf` files (or any file starting with `%PDF-`) open in a tab
   like Markdown files, from the Open dialog, the command line, drag and drop,
   links, a second launch or the saved session. All pages are stacked with a
@@ -196,7 +221,11 @@ executable, so no extra DLL is needed.
 
 `build.ps1` first runs `get-dependencies.ps1`, which unpacks MD4C, PDFio and
 zlib into the git-ignored `native\md4c`, `native\pdfio` and `native\zlib`
-folders. The archive is taken, in order, from the
+folders, and the CC-CEDICT dictionary (`cedict_ts.u8`) with jieba's word
+counts (`jieba_dict.txt`, pinned to a commit) into `native\cedict`; the build
+copies both next to each `WinMR.exe`. MDBG republishes CC-CEDICT
+daily under the same URL, so when the pinned archive's checksum no longer
+matches, the current one is used with a warning, like a vanished pin. The archive is taken, in order, from the
 `artifacts\downloads` cache, from the folder named by the `WAVEDSP_DEPS_MIRROR`
 environment variable, or from the pinned URL, always checked against the pinned
 SHA-256. If a pinned archive has disappeared upstream, the newest MD4C tag
@@ -330,7 +359,7 @@ WinMR.exe [options] [file ...]
 | Ctrl+wheel | Larger / smaller text size (PDF: zoom) |
 | F6 | Move focus between contents and document |
 | F1 | Help Topics |
-| Esc | Close the find bar |
+| Esc | Close the translation popup or the find bar |
 
 ## Settings
 
@@ -340,7 +369,8 @@ the theme, the text size (`TextScale`, in percent), the window or the sidebar
 change. A PDF tab also stores its page (`Page<n>`, `PageOffset<n>` in
 thousandths of the page) and zoom (`Zoom<n>`, 0 for fit width), and `Folded<n>` = 1 once its
 bookmarks (or an EPUB tab's contents) have been folded to the top level, so
-your own folding is kept.
+your own folding is kept. `HoverTranslate` = 0 turns off the translation
+popup on hover (Translate on Hover in the text's right-click menu).
 
 ## Supported files
 
