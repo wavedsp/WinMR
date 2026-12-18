@@ -887,7 +887,7 @@ public:
         "\\red250\\green141\\blue62;\\red134\\green179\\blue0;"
         "\\red85\\green180\\blue212;\\red163\\green122\\blue204;"
         "\\red240\\green113\\blue113;\\red152\\green157\\blue161;"
-        "\\red219\\green219\\blue219;\\red168\\green98\\blue10;"
+        "\\red219\\green219\\blue219;\\red179\\green92\\blue0;"
         "\\red250\\green141\\blue62;\\red118\\green160\\blue0;\\red135\\green140\\blue145;"
         "\\red163\\green122\\blue204;\\red219\\green140\\blue40;\\red57\\green158\\blue230;}"
       : "{\\colortbl;\\red179\\green177\\blue173;\\red10\\green14\\blue20;"

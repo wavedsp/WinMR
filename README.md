@@ -172,9 +172,13 @@ executable, so no extra DLL is needed.
 
 ## Requirements
 
-- Windows 10 or 11, x64 (PDF viewing uses Windows.Data.Pdf, part of Windows)
+- Windows 10 or 11, x64 or ARM64 (PDF viewing uses Windows.Data.Pdf, part of Windows)
 - Visual Studio 2022 with the "Desktop development with C++" workload (MSVC
   x64 tools and the bundled CMake), or CMake 3.24 or newer on the `PATH`
+- For the ARM64 build, "MSVC v143 - VS 2022 C++ ARM64/ARM64EC build tools (Latest)"
+  (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`); without it `build.ps1`
+  builds x64 only and prints a warning. `build.ps1` builds ARM64 with the newest
+  installed MSVC that has the ARM64 compiler
 - Network access on first build: `get-dependencies.ps1` downloads MD4C,
   PDFio and zlib at the versions pinned in `native-dependencies.json` and
   verifies their SHA-256
@@ -183,8 +187,10 @@ executable, so no extra DLL is needed.
 ## Build
 
 ```powershell
-.\build.ps1          # Release build, writes bin\WinMR.exe, bin\WinMR.wlx64 and bin\WinMR-convert.exe
-.\build.ps1 -Test    # also runs the ctest suite (Markdown rendering, PDF and EPUB tests)
+.\build.ps1          # Release build, writes bin\WinMR.exe, bin\WinMR.wlx64 and bin\WinMR-convert.exe,
+                     # plus bin\arm64\WinMR.exe and bin\arm64\WinMR-convert.exe
+.\build.ps1 -Test    # also runs the ctest suite (Markdown rendering, PDF and EPUB tests) on the x64 build
+.\build.ps1 -NoArm64 # x64 only
 .\build.ps1 -OutputDirectory D:\apps\WinMR
 ```
 
@@ -200,8 +206,17 @@ it in `native-dependencies.json` once it is tested. If nothing can be
 downloaded, the build stops with an error saying which file to restore.
 
 `build.ps1` then finds Visual Studio with `vswhere`, configures CMake into `out\`
-and copies `LICENSE.txt`, `THIRD_PARTY_NOTICES.md` and PDFio's
-`LICENSE-PDFio.txt` next to the executable.
+with the matching generator (for example `Visual Studio 17 2022`) and the newest
+installed MSVC that has the compiler for each target, whatever Visual Studio's
+default-toolset files say. If Visual Studio or the MSVC version changes, it
+reconfigures `out\` and `out-arm64\` from scratch, so no particular compiler
+version is needed. It copies `LICENSE.txt`, `THIRD_PARTY_NOTICES.md` and PDFio's
+`LICENSE-PDFio.txt` next to the executable. It then configures a second tree,
+`out-arm64\`, with `-A ARM64` and builds the ARM64 `WinMR.exe` and
+`WinMR-convert.exe` (for Windows on ARM PCs such as the Surface Pro X) into
+`bin\arm64`. Total Commander is x64 only, so CMake leaves out the Lister plugin
+when the target is ARM64 (option `WINMR_LISTER`), and the ARM64 tests are not
+built because they cannot run on an x64 PC.
 A direct CMake configure compiles the `native` folders when they exist,
 otherwise CMake downloads the pinned archives itself. PDFio and zlib are built
 as static libraries without warnings (they are third-party code); PDFio opens
@@ -349,7 +364,7 @@ they end in `.md`, `.markdown`, `.txt`, `.pdf` or `.epub`.
 
 ## Total Commander Lister plugin
 
-Every build also writes `WinMR.wlx64`, a 64-bit Lister plugin for Total
+Every x64 build also writes `WinMR.wlx64`, a 64-bit Lister plugin for Total
 Commander made from the same reader code, and `WinMR_wlx.zip`, the plugin
 packed with `pluginst.inf`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.md` and
 `LICENSE-PDFio.txt` for automatic installation. It shows Markdown, plain

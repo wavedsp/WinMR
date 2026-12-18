@@ -93,6 +93,13 @@ add_library(winmr_epub STATIC src/epub.cpp)
 target_link_libraries(winmr_epub PUBLIC winmr_document PRIVATE winmr_zlib)
 
 set(WINMR_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/bin" CACHE PATH "Executable and license output directory")
+# Total Commander is x64 only, so an ARM64 build makes just WinMR.exe and WinMR-convert.exe.
+if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^ARM")
+  set(WINMR_LISTER_DEFAULT OFF)
+else()
+  set(WINMR_LISTER_DEFAULT ON)
+endif()
+option(WINMR_LISTER "Build the Total Commander Lister plugin (WinMR.wlx64)" ${WINMR_LISTER_DEFAULT})
 add_executable(WinMR WIN32 src/main.cpp src/helpwindow.cpp src/pdfview.cpp src/app.rc src/app.manifest)
 target_link_libraries(WinMR PRIVATE winmr_reader winmr_pdf winmr_epub comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
 set_target_properties(WinMR PROPERTIES
@@ -112,39 +119,41 @@ set_target_properties(WinMRConvert PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY_RELEASE "${WINMR_OUTPUT}"
 )
 
-# WinMR.wlx64, the Lister plugin, built next to WinMR.exe. It shows Markdown,
-# EPUB and PDF like WinMR.exe, with the same page view for PDF.
-add_library(WinMRLister SHARED src/lister.cpp src/pdfview.cpp src/lister.rc src/lister.def)
-target_link_libraries(WinMRLister PRIVATE winmr_reader winmr_pdf winmr_epub comctl32 shell32 uxtheme)
-set_target_properties(WinMRLister PROPERTIES
-  OUTPUT_NAME WinMR
-  SUFFIX ".wlx64"
-  PDB_NAME WinMR.wlx64
-  RUNTIME_OUTPUT_DIRECTORY "${WINMR_OUTPUT}"
-  RUNTIME_OUTPUT_DIRECTORY_DEBUG "${WINMR_OUTPUT}"
-  RUNTIME_OUTPUT_DIRECTORY_RELEASE "${WINMR_OUTPUT}"
-)
-target_compile_definitions(WinMRLister PRIVATE _WIN32_WINNT=0x0A00)
+if(WINMR_LISTER)
+  # WinMR.wlx64, the Lister plugin, built next to WinMR.exe. It shows Markdown,
+  # EPUB and PDF like WinMR.exe, with the same page view for PDF.
+  add_library(WinMRLister SHARED src/lister.cpp src/pdfview.cpp src/lister.rc src/lister.def)
+  target_link_libraries(WinMRLister PRIVATE winmr_reader winmr_pdf winmr_epub comctl32 shell32 uxtheme)
+  set_target_properties(WinMRLister PROPERTIES
+    OUTPUT_NAME WinMR
+    SUFFIX ".wlx64"
+    PDB_NAME WinMR.wlx64
+    RUNTIME_OUTPUT_DIRECTORY "${WINMR_OUTPUT}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${WINMR_OUTPUT}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${WINMR_OUTPUT}"
+  )
+  target_compile_definitions(WinMRLister PRIVATE _WIN32_WINNT=0x0A00)
 
-# WinMR_wlx.zip: Total Commander offers to install a plugin from an archive
-# with pluginst.inf at its root. `file=` names the 32-bit file; 64-bit Total
-# Commander appends "64" itself.
-set(WINMR_PACKAGE "${CMAKE_CURRENT_BINARY_DIR}/lister-package")
-# The build changes into WORKING_DIRECTORY before any command runs.
-file(MAKE_DIRECTORY "${WINMR_PACKAGE}")
-add_custom_command(TARGET WinMRLister POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:WinMRLister>" "${CMAKE_CURRENT_SOURCE_DIR}/src/pluginst.inf"
-    "${WINMR_PACKAGE}"
-  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${WINMR_PACKAGE}/LICENSE.txt"
-  # PDFio and zlib are compiled into the plugin, so their notices go with it.
-  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${WINMR_PACKAGE}"
-  COMMAND ${CMAKE_COMMAND} -E copy "${pdfio_SOURCE_DIR}/LICENSE" "${WINMR_PACKAGE}/LICENSE-PDFio.txt"
-  COMMAND ${CMAKE_COMMAND} -E rm -f "${WINMR_OUTPUT}/WinMR_wlx.zip"
-  COMMAND ${CMAKE_COMMAND} -E tar cf "${WINMR_OUTPUT}/WinMR_wlx.zip" --format=zip
-    WinMR.wlx64 pluginst.inf LICENSE.txt THIRD_PARTY_NOTICES.md LICENSE-PDFio.txt
-  WORKING_DIRECTORY "${WINMR_PACKAGE}"
-  VERBATIM
-)
+  # WinMR_wlx.zip: Total Commander offers to install a plugin from an archive
+  # with pluginst.inf at its root. `file=` names the 32-bit file; 64-bit Total
+  # Commander appends "64" itself.
+  set(WINMR_PACKAGE "${CMAKE_CURRENT_BINARY_DIR}/lister-package")
+  # The build changes into WORKING_DIRECTORY before any command runs.
+  file(MAKE_DIRECTORY "${WINMR_PACKAGE}")
+  add_custom_command(TARGET WinMRLister POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:WinMRLister>" "${CMAKE_CURRENT_SOURCE_DIR}/src/pluginst.inf"
+      "${WINMR_PACKAGE}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${WINMR_PACKAGE}/LICENSE.txt"
+    # PDFio and zlib are compiled into the plugin, so their notices go with it.
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${WINMR_PACKAGE}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${pdfio_SOURCE_DIR}/LICENSE" "${WINMR_PACKAGE}/LICENSE-PDFio.txt"
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${WINMR_OUTPUT}/WinMR_wlx.zip"
+    COMMAND ${CMAKE_COMMAND} -E tar cf "${WINMR_OUTPUT}/WinMR_wlx.zip" --format=zip
+      WinMR.wlx64 pluginst.inf LICENSE.txt THIRD_PARTY_NOTICES.md LICENSE-PDFio.txt
+    WORKING_DIRECTORY "${WINMR_PACKAGE}"
+    VERBATIM
+  )
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -162,9 +171,12 @@ if(BUILD_TESTING)
 endif()
 
 if(MSVC)
-  foreach(target winmr_document winmr_reader winmr_pdf winmr_epub WinMR WinMRLister WinMRConvert)
+  foreach(target winmr_document winmr_reader winmr_pdf winmr_epub WinMR WinMRConvert)
     target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
   endforeach()
+  if(WINMR_LISTER)
+    target_compile_options(WinMRLister PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
+  endif()
   if(BUILD_TESTING)
     target_compile_options(winmr_tests PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
     target_compile_options(winmr_pdf_tests PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)

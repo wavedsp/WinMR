@@ -1,4 +1,5 @@
 /out/
+/out-arm64/
 /bin/
 /.vs/
 *.user
