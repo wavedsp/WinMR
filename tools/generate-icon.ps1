@@ -37,6 +37,9 @@ function Render-Icon([int]$Size) {
     $pen = $null
     if ($path.HasAttribute('stroke')) {
       $pen = [Windows.Media.Pen]::new((Get-Brush $path.stroke), [double]::Parse($path.GetAttribute('stroke-width'), $invariant))
+      $pen.LineJoin = [Windows.Media.PenLineJoin]::Round
+      $pen.StartLineCap = [Windows.Media.PenLineCap]::Round
+      $pen.EndLineCap = [Windows.Media.PenLineCap]::Round
     }
     $drawing.DrawGeometry((Get-Brush $path.fill), $pen, [Windows.Media.Geometry]::Parse($path.d))
   }
