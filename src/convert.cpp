@@ -24,8 +24,11 @@
 #include "epub.h"
 
 #include <windows.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cwctype>
 #include <filesystem>
@@ -39,6 +42,118 @@
 namespace {
 
 namespace fs = std::filesystem;
+using Microsoft::WRL::ComPtr;
+
+constexpr UINT ConvertedMaxPixels = 1600;
+
+bool PngResolution(const std::vector<unsigned char>& bytes, double& dpiX, double& dpiY) {
+  if (bytes.size() < 33 || bytes[0] != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G')
+    return false;
+  for (size_t at = 8; at + 12 <= bytes.size();) {
+    uint32_t length = (static_cast<uint32_t>(bytes[at]) << 24) |
+      (static_cast<uint32_t>(bytes[at + 1]) << 16) |
+      (static_cast<uint32_t>(bytes[at + 2]) << 8) | bytes[at + 3];
+    if (at + 12 + length > bytes.size()) return false;
+    if (bytes[at + 4] == 'p' && bytes[at + 5] == 'H' && bytes[at + 6] == 'Y' &&
+        bytes[at + 7] == 's' && length >= 9 && bytes[at + 16] == 1) {
+      const uint32_t ppmX = (static_cast<uint32_t>(bytes[at + 8]) << 24) |
+        (static_cast<uint32_t>(bytes[at + 9]) << 16) |
+        (static_cast<uint32_t>(bytes[at + 10]) << 8) | bytes[at + 11];
+      const uint32_t ppmY = (static_cast<uint32_t>(bytes[at + 12]) << 24) |
+        (static_cast<uint32_t>(bytes[at + 13]) << 16) |
+        (static_cast<uint32_t>(bytes[at + 14]) << 8) | bytes[at + 15];
+      if (ppmX && ppmY) {
+        dpiX = ppmX * 0.0254;
+        dpiY = ppmY * 0.0254;
+        return true;
+      }
+    }
+    at += 12 + length;
+  }
+  return false;
+}
+
+std::vector<BYTE> ScalePicture(const std::vector<unsigned char>& original) {
+  if (original.empty()) return {};
+  ComPtr<IWICImagingFactory> factory;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&factory)))) return {};
+  ComPtr<IWICStream> stream;
+  if (FAILED(factory->CreateStream(&stream)) ||
+      FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(original.data()),
+                                          static_cast<DWORD>(original.size())))) return {};
+  ComPtr<IWICBitmapDecoder> decoder;
+  if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)))
+    return {};
+  ComPtr<IWICBitmapFrameDecode> frame;
+  if (FAILED(decoder->GetFrame(0, &frame))) return {};
+  UINT width = 0, height = 0;
+  if (FAILED(frame->GetSize(&width, &height)) || !width || !height) return {};
+
+  double dpiX = 96, dpiY = 96;
+  if (FAILED(frame->GetResolution(&dpiX, &dpiY)) || dpiX <= 0 || dpiY <= 0) dpiX = dpiY = 96;
+  PngResolution(original, dpiX, dpiY);
+  UINT targetWidth = width, targetHeight = height;
+  // Keep small inline glyph pictures (gaiji) at their source resolution.
+  // DPI-normalizing them before em-title sizing makes them unnecessarily blurry.
+  if (std::max(width, height) >= 512) {
+    targetWidth = dpiX > 96 ? std::max(1u, static_cast<UINT>(std::lround(width * 96 / dpiX))) : width;
+    targetHeight = dpiY > 96 ? std::max(1u, static_cast<UINT>(std::lround(height * 96 / dpiY))) : height;
+  }
+  const UINT limit = std::max(targetWidth, targetHeight);
+  if (limit > ConvertedMaxPixels) {
+    const double ratio = static_cast<double>(ConvertedMaxPixels) / limit;
+    targetWidth = std::max(1u, static_cast<UINT>(targetWidth * ratio));
+    targetHeight = std::max(1u, static_cast<UINT>(targetHeight * ratio));
+  }
+  if (targetWidth >= width && targetHeight >= height) return {};
+
+  GUID container{};
+  decoder->GetContainerFormat(&container);
+  const bool jpeg = container == GUID_ContainerFormatJpeg;
+  ComPtr<IWICBitmapSource> source = frame;
+  if (targetWidth != width || targetHeight != height) {
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(frame.Get(), targetWidth, targetHeight, WICBitmapInterpolationModeHighQualityCubic)))
+      return {};
+    source = scaler;
+  }
+
+  ComPtr<IStream> output;
+  if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &output))) return {};
+  ComPtr<IWICBitmapEncoder> encoder;
+  if (FAILED(factory->CreateEncoder(jpeg ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng,
+                                    nullptr, &encoder)) ||
+      FAILED(encoder->Initialize(output.Get(), WICBitmapEncoderNoCache))) return {};
+  ComPtr<IWICBitmapFrameEncode> encoded;
+  ComPtr<IPropertyBag2> properties;
+  if (FAILED(encoder->CreateNewFrame(&encoded, &properties)) ||
+      FAILED(encoded->Initialize(properties.Get())) ||
+      FAILED(encoded->SetSize(targetWidth, targetHeight)) ||
+      FAILED(encoded->SetResolution(96, 96))) return {};
+  const GUID pixelFormat = jpeg ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
+  GUID selected = pixelFormat;
+  if (FAILED(encoded->SetPixelFormat(&selected))) return {};
+  if (selected != pixelFormat) return {};
+
+  ComPtr<IWICFormatConverter> converter;
+  if (FAILED(factory->CreateFormatConverter(&converter)) ||
+      FAILED(converter->Initialize(source.Get(), pixelFormat, WICBitmapDitherTypeNone,
+                                    nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+      FAILED(encoded->WriteSource(converter.Get(), nullptr)) ||
+      FAILED(encoded->Commit()) ||
+      FAILED(encoder->Commit())) return {};
+
+  HGLOBAL memory = nullptr;
+  if (FAILED(GetHGlobalFromStream(output.Get(), &memory)) || !memory) return {};
+  const auto* data = static_cast<const BYTE*>(GlobalLock(memory));
+  if (!data) return {};
+  const SIZE_T size = GlobalSize(memory);
+  std::vector<BYTE> result(data, data + size);
+  GlobalUnlock(memory);
+  return result;
+}
 
 void Print(const std::wstring& text) {
   const auto bytes = winmr::ToUtf8(text + L"\n");
@@ -101,15 +216,9 @@ std::string ConvertEpub(const fs::path& path, const fs::path& target, size_t& pi
     return offset;
   };
 
-  // Anchors for the links within the book, and headings for the entries of
-  // its table of contents that do not lead to one. Inserted from the end,
-  // those at one place keep their order.
+  // Headings for the entries of its table of contents that do not lead to
+  // one. Raw HTML anchors are omitted: WinMR's Markdown reader disables HTML.
   std::vector<std::pair<size_t, std::string>> inserts;
-  const auto prefix = winmr::ToUtf8(winmr::epub::LinkPrefix);
-  for (size_t n = 0; n < book.anchors.size(); ++n) {
-    if (book.anchors[n] == std::string::npos) continue;
-    inserts.emplace_back(lineStart(book.anchors[n]), "<a id=\"" + prefix + std::to_string(n) + "\"></a>\n\n");
-  }
   std::set<size_t> headed;
   for (const auto& entry : book.contents) {
     const size_t at = lineStart(entry.offset);
@@ -133,18 +242,27 @@ std::string ConvertEpub(const fs::path& path, const fs::path& target, size_t& pi
   std::vector<std::wstring> files(book.pictures.size());
   pictures = 0;
   for (size_t i = 0; i < book.pictures.size(); ++i) {
-    const auto bytes = book.Picture(i);
+    auto bytes = book.Picture(i);
     if (bytes.empty()) continue;
+    const auto scaled = ScalePicture(bytes);
+    if (!scaled.empty()) bytes = scaled;
     std::wstring name;
     try { name = fs::path(winmr::FromUtf8(book.pictures[i])).filename().wstring(); } catch (const std::exception&) {}
     if (name.empty()) name = L"picture";
+    if (!scaled.empty()) {
+      const bool jpeg = [&] {
+        const auto lower = Lower(name);
+        return lower.ends_with(L".jpg") || lower.ends_with(L".jpeg");
+      }();
+      name = fs::path(name).replace_extension(jpeg ? L".jpg" : L".png").wstring();
+    }
     files[i] = std::to_wstring(i) + L"-" + name;
     fs::create_directories(folder);
-    WriteFile(folder / files[i], std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    WriteFile(folder / files[i],
+              std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     ++pictures;
   }
   const auto pictureTag = "<" + winmr::ToUtf8(winmr::epub::PicturePrefix);
-  const auto emTitle = " \"" + winmr::ToUtf8(winmr::PictureEmTitle);
   std::string result;
   size_t copied = 0;
   for (size_t at = markdown.find(pictureTag); at != std::string::npos; at = markdown.find(pictureTag, at + 1)) {
@@ -155,10 +273,6 @@ std::string ConvertEpub(const fs::path& path, const fs::path& target, size_t& pi
     const auto& file = index < files.size() ? files[index] : std::wstring();
     result += "<" + winmr::ToUtf8(file.empty() ? L"missing" : folderName + L"/" + file) + ">";
     copied = close + 1;
-    if (markdown.compare(copied, emTitle.size(), emTitle) == 0) {
-      const auto end = markdown.find('"', copied + emTitle.size());
-      if (end != std::string::npos) copied = end + 1;
-    }
   }
   result.append(markdown, copied, std::string::npos);
 
@@ -182,6 +296,7 @@ constexpr const wchar_t* Usage =
 
 int wmain(int argc, wchar_t** argv) {
   SetConsoleOutputCP(CP_UTF8);
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   bool recurse = false, force = false;
   std::vector<fs::path> inputs;
   for (int i = 1; i < argc; ++i) {
@@ -211,7 +326,7 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   std::sort(books.begin(), books.end());
-  if (books.empty()) { Print(L"No .txt or .epub books found."); return 0; }
+  if (books.empty()) { if (SUCCEEDED(com)) CoUninitialize(); Print(L"No .txt or .epub books found."); return 0; }
 
   size_t converted = 0, skipped = 0, failed = 0;
   std::set<fs::path> written;
@@ -248,5 +363,6 @@ int wmain(int argc, wchar_t** argv) {
   }
   Print(std::to_wstring(converted) + L" converted, " + std::to_wstring(skipped) + L" skipped, " +
     std::to_wstring(failed) + L" failed.");
+  if (SUCCEEDED(com)) CoUninitialize();
   return failed ? 1 : 0;
 }

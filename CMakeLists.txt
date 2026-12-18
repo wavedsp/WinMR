@@ -111,7 +111,7 @@ target_compile_definitions(WinMR PRIVATE _WIN32_WINNT=0x0A00)
 
 # WinMR-convert.exe: converts the .txt and .epub books in a folder to Markdown.
 add_executable(WinMRConvert src/convert.cpp)
-target_link_libraries(WinMRConvert PRIVATE winmr_epub)
+target_link_libraries(WinMRConvert PRIVATE winmr_epub ole32 windowscodecs)
 set_target_properties(WinMRConvert PROPERTIES
   OUTPUT_NAME WinMR-convert
   RUNTIME_OUTPUT_DIRECTORY "${WINMR_OUTPUT}"

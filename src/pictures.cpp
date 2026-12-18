@@ -20,6 +20,7 @@
 #include <cwctype>
 #include <fstream>
 #include <iterator>
+#include <cmath>
 #include <vector>
 
 namespace winmr {
@@ -121,12 +122,25 @@ bool Decode(const std::vector<BYTE>& original, Picture& picture) {
   UINT width = 0, height = 0;
   if (FAILED(frame->GetSize(&width, &height)) || !width || !height) return false;
 
+  double dpiX = 96, dpiY = 96;
+  if (FAILED(frame->GetResolution(&dpiX, &dpiY)) || dpiX <= 0 || dpiY <= 0) dpiX = dpiY = 96;
+  UINT newWidth = width, newHeight = height;
+  // Small inline glyph pictures (gaiji) are also often marked at 192 DPI.
+  // Halving those source dimensions makes their fixed em-sized rendering blurry.
+  if (std::max(width, height) >= 512) {
+    newWidth = dpiX > 96 ? std::max(1u, static_cast<UINT>(std::lround(width * 96 / dpiX))) : width;
+    newHeight = dpiY > 96 ? std::max(1u, static_cast<UINT>(std::lround(height * 96 / dpiY))) : height;
+  }
+  const UINT limit = std::max(newWidth, newHeight);
+  if (limit > MaxPixels) {
+    const double ratio = static_cast<double>(MaxPixels) / limit;
+    newWidth = std::max(1u, static_cast<UINT>(newWidth * ratio));
+    newHeight = std::max(1u, static_cast<UINT>(newHeight * ratio));
+  }
+
   ComPtr<IWICBitmapSource> source = frame;
   bool scaled = false;
-  if (width > MaxPixels || height > MaxPixels) {
-    const double ratio = static_cast<double>(MaxPixels) / std::max(width, height);
-    const UINT newWidth = std::max(1u, static_cast<UINT>(width * ratio));
-    const UINT newHeight = std::max(1u, static_cast<UINT>(height * ratio));
+  if (newWidth != width || newHeight != height) {
     ComPtr<IWICBitmapScaler> scaler;
     if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
         FAILED(scaler->Initialize(frame.Get(), newWidth, newHeight, WICBitmapInterpolationModeHighQualityCubic)))
