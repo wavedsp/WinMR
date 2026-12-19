@@ -64,6 +64,49 @@ using winmr::AyuLight;
 using winmr::Palette;
 using winmr::RichText;
 
+struct MonitorSearch {
+  std::wstring device;
+  HMONITOR result = nullptr;
+};
+
+BOOL CALLBACK FindMonitorCallback(HMONITOR monitor, HDC, LPRECT, LPARAM parameter) {
+  auto* search = reinterpret_cast<MonitorSearch*>(parameter);
+  MONITORINFOEXW info{};
+  info.cbSize = sizeof(info);
+  if (GetMonitorInfoW(monitor, &info) && search->device == info.szDevice) {
+    search->result = monitor;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+HMONITOR FindMonitorByDevice(const std::wstring& device) {
+  if (device.empty()) return nullptr;
+  MonitorSearch search{device};
+  EnumDisplayMonitors(nullptr, nullptr, FindMonitorCallback, reinterpret_cast<LPARAM>(&search));
+  return search.result;
+}
+
+MONITORINFOEXW MonitorDetails(HMONITOR monitor) {
+  MONITORINFOEXW info{};
+  info.cbSize = sizeof(info);
+  if (monitor) GetMonitorInfoW(monitor, &info);
+  return info;
+}
+
+void ClampToMonitorWorkArea(RECT& rect, const RECT& work) {
+  const int workWidth = static_cast<int>(work.right - work.left);
+  const int workHeight = static_cast<int>(work.bottom - work.top);
+  const int width = std::clamp(static_cast<int>(rect.right - rect.left), 1, workWidth);
+  const int height = std::clamp(static_cast<int>(rect.bottom - rect.top), 1, workHeight);
+  rect.left = std::clamp(static_cast<int>(rect.left), static_cast<int>(work.left),
+    static_cast<int>(work.right) - width);
+  rect.top = std::clamp(static_cast<int>(rect.top), static_cast<int>(work.top),
+    static_cast<int>(work.bottom) - height);
+  rect.right = rect.left + width;
+  rect.bottom = rect.top + height;
+}
+
 // The tab strip shows every open file, ten to a row in at most two rows, so
 // nothing is ever scrolled out of sight. Opening more is refused with a warning.
 constexpr size_t MaxTabs = 20;
@@ -816,11 +859,18 @@ public:
     GetWindowPlacement(window, &placement);
     // The normal position, so a maximised window comes back to its old size
     // when it is restored down.
-    const auto& rect = placement.rcNormalPosition;
+    RECT rect = placement.rcNormalPosition;
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    const MONITORINFOEXW monitorInfo = MonitorDetails(monitor);
+    OffsetRect(&rect, monitorInfo.rcWork.left - monitorInfo.rcMonitor.left,
+      monitorInfo.rcWork.top - monitorInfo.rcMonitor.top);
     write(L"Left", std::to_wstring(rect.left));
     write(L"Top", std::to_wstring(rect.top));
     write(L"Width", std::to_wstring(rect.right - rect.left));
     write(L"Height", std::to_wstring(rect.bottom - rect.top));
+    write(L"Monitor", monitorInfo.szDevice);
+    write(L"MonitorOffsetX", std::to_wstring(rect.left - monitorInfo.rcWork.left));
+    write(L"MonitorOffsetY", std::to_wstring(rect.top - monitorInfo.rcWork.top));
     write(L"Maximized", IsZoomed(window) ? L"1" : L"0");
     WriteSection(L"WinMR", session);
 
@@ -1868,7 +1918,7 @@ public:
     TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
     DestroyMenu(menu);
   }
-
+
   // ===================== Translation =======================
 
   // CC-CEDICT is read the first time the mouse moves over the text (about
@@ -3734,22 +3784,45 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (FAILED(largeIcon) || FAILED(smallIcon)) throw std::runtime_error("Cannot load the WinMR application icon.");
     windowClass.lpszClassName = className.c_str();
     RegisterClassExW(&windowClass);
-    const int left = app.ReadNumber(L"Left", 80);
-    const int top = app.ReadNumber(L"Top", 80);
     const int width = std::clamp(app.ReadNumber(L"Width", 1280), 640, 5000);
     const int height = std::clamp(app.ReadNumber(L"Height", 850), 420, 4000);
+    RECT savedRect{
+      app.ReadNumber(L"Left", 80),
+      app.ReadNumber(L"Top", 80),
+      app.ReadNumber(L"Left", 80) + width,
+      app.ReadNumber(L"Top", 80) + height
+    };
+    const std::wstring monitorDevice = app.ReadSetting(L"Monitor");
+    const std::wstring offsetXSetting = app.ReadSetting(L"MonitorOffsetX");
+    const std::wstring offsetYSetting = app.ReadSetting(L"MonitorOffsetY");
+    const bool hasOffsets = !offsetXSetting.empty() && !offsetYSetting.empty();
+    HMONITOR target = !monitorDevice.empty() ? FindMonitorByDevice(monitorDevice) : nullptr;
+    if (!target && monitorDevice.empty()) target = MonitorFromRect(&savedRect, MONITOR_DEFAULTTONULL);
+    if (!target) {
+      const POINT origin{};
+      target = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    }
+    MONITORINFOEXW targetInfo = MonitorDetails(target);
+    RECT rect = savedRect;
+    if (hasOffsets) {
+      rect.left = targetInfo.rcWork.left + app.ReadNumber(L"MonitorOffsetX", 0);
+      rect.top = targetInfo.rcWork.top + app.ReadNumber(L"MonitorOffsetY", 0);
+      rect.right = rect.left + width;
+      rect.bottom = rect.top + height;
+    }
+    ClampToMonitorWorkArea(rect, targetInfo.rcWork);
     const HWND window = CreateWindowExW(WS_EX_ACCEPTFILES, className.c_str(), L"WinMR",
       WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, width, height,
       nullptr, nullptr, instance, &app);
     if (!window) throw std::runtime_error("Cannot create the application window.");
     const bool maximized = !app.options.smoke && app.ReadNumber(L"Maximized", 0);
-    // The saved rectangle is the restored size, so a maximized window still
-    // comes back to it when restored. The saved monitor may have been
-    // unplugged since; then Windows' own placement stands.
-    RECT rect{left, top, left + std::max(width, static_cast<int>(app.MinimumWindowSize().cx)), top + height};
+    // SetWindowPlacement uses workspace coordinates for rcNormalPosition.
+    RECT workspaceRect = rect;
+    OffsetRect(&workspaceRect, -(targetInfo.rcWork.left - targetInfo.rcMonitor.left),
+      -(targetInfo.rcWork.top - targetInfo.rcMonitor.top));
     WINDOWPLACEMENT placement{sizeof(placement)};
-    if (MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) && GetWindowPlacement(window, &placement)) {
-      placement.rcNormalPosition = rect;
+    if (GetWindowPlacement(window, &placement)) {
+      placement.rcNormalPosition = workspaceRect;
       placement.showCmd = maximized ? SW_SHOWMAXIMIZED : show;
       SetWindowPlacement(window, &placement);
     } else ShowWindow(window, maximized ? SW_SHOWMAXIMIZED : show);
