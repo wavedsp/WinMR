@@ -9,10 +9,15 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $vsInfo = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | ConvertFrom-Json
 if (!$vsInfo) { throw 'Visual Studio C++ desktop build tools are required.' }
 $vs = $vsInfo[0].installationPath
-# The generator follows the Visual Studio found, e.g. "Visual Studio 17 2022".
-$generator = "Visual Studio $(([version]$vsInfo[0].installationVersion).Major) $($vsInfo[0].catalog.productLineVersion)"
 $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
 if (!(Test-Path $cmake)) { $cmake = (Get-Command cmake -ErrorAction Stop).Source }
+# The generator follows the Visual Studio found, e.g. "Visual Studio 17 2022". It is
+# taken from CMake's own list by major version: vswhere's catalog.productLineVersion
+# is the year for VS 2022 but "18" for VS 2026, so it cannot name the generator.
+$vsMajor = ([version]$vsInfo[0].installationVersion).Major
+$generator = (& $cmake -E capabilities | ConvertFrom-Json).generators.name |
+  Where-Object { $_ -match "^Visual Studio $vsMajor \d{4}$" } | Select-Object -First 1
+if (!$generator) { throw "$cmake has no generator for Visual Studio $vsMajor; install a newer CMake." }
 
 # The newest installed MSVC with a compiler for $arch. MSBuild otherwise takes the
 # toolset named by VC\Auxiliary\Build's default files, which can point at an older

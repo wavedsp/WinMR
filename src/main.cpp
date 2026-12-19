@@ -49,6 +49,7 @@
 #include <chrono>
 #include <cwctype>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -125,6 +126,7 @@ constexpr int TranslateCommand = 123;
 constexpr int HoverTranslateCommand = 124;
 constexpr int CopyCommand = 125;
 constexpr int SelectAllCommand = 126;
+constexpr size_t MaxHistory = 200; // documents remembered in settings.ini's [History]
 constexpr int ScaleStep = 10;      // percent per key press, wheel notch or "A" click
 constexpr int TextScaleTip = 1000; // tooltip id; the tab tools count up from 1
 
@@ -171,6 +173,20 @@ struct Tab {
   // are first shown folded to the top level, like a PDF's bookmarks.
   bool epub = false;
   std::shared_ptr<const winmr::epub::Book> book;
+  bool hoverTranslate = false;     // show translations when the mouse rests on a word
+};
+
+// What WinMR remembers about a document after its tab is closed, so opening
+// it again comes back to the same place with the same settings. Kept in
+// settings.ini's [History], most recently used first.
+struct DocumentRecord {
+  std::filesystem::path path;
+  LONG scroll = 0;                 // the reader's vertical scroll position
+  winmr::PdfPosition pdfPosition;  // a PDF's page and zoom (0 = fit width)
+  int pdfZoom = 0;
+  bool folded = false;             // a PDF's or EPUB book's contents folded once
+  std::set<std::wstring> collapsed;
+  bool hoverTranslate = false;
 };
 
 // A clickable area of the hand-painted chrome.
@@ -590,7 +606,7 @@ public:
   std::string loadError;
   std::thread dictionaryLoader;
   winmr::TranslationPopup popup;
-  bool hoverTranslate = true;      // show translations when the mouse rests on a word
+  std::vector<DocumentRecord> history;
   bool popupPinned = false;        // opened from the menu: stays until a click, key or scroll
   LONG popupStart = 0;             // the reader characters the popup is about
   LONG popupEnd = 0;
@@ -643,6 +659,140 @@ public:
     return static_cast<int>(GetPrivateProfileIntW(L"WinMR", key, fallback, state.c_str()));
   }
 
+  // ===================== Document history =======================
+
+  std::vector<DocumentRecord>::iterator FindRecord(const std::filesystem::path& path) {
+    return std::find_if(history.begin(), history.end(), [&](const DocumentRecord& record) {
+      return _wcsicmp(record.path.c_str(), path.c_str()) == 0;
+    });
+  }
+
+  bool IsOpen(const std::filesystem::path& path) const {
+    return std::any_of(tabs.begin(), tabs.end(),
+      [&](const Tab& tab) { return _wcsicmp(tab.path.c_str(), path.c_str()) == 0; });
+  }
+
+  // Gives a tab the place and settings it had when the document was last open.
+  void ApplyRecord(Tab& tab) {
+    const auto found = FindRecord(tab.path);
+    if (found == history.end()) return;
+    tab.scroll.y = found->scroll;
+    if (tab.pdf) {
+      tab.pdfPosition = found->pdfPosition;
+      tab.pdfZoom = found->pdfZoom;
+    }
+    tab.folded = (tab.pdf || tab.epub) && found->folded;
+    tab.collapsed = found->collapsed;
+    tab.hoverTranslate = found->hoverTranslate;
+  }
+
+  // Records the tab's place and settings. When `used`, the document becomes
+  // the most recently used, the last to be forgotten: opening it, switching
+  // to its tab and closing it all count as use.
+  void Remember(const Tab& tab, bool used = true) {
+    auto found = FindRecord(tab.path);
+    if (found == history.end() || used) {
+      if (found != history.end()) history.erase(found);
+      history.insert(history.begin(), DocumentRecord{tab.path});
+      found = history.begin();
+    }
+    found->scroll = tab.scroll.y;
+    found->pdfPosition = tab.pdf ? tab.pdfPosition : winmr::PdfPosition{};
+    found->pdfZoom = tab.pdf ? tab.pdfZoom : 0;
+    found->folded = (tab.pdf || tab.epub) && tab.folded;
+    found->collapsed = tab.collapsed;
+    found->hoverTranslate = tab.hoverTranslate;
+    // Past MaxHistory the least recently used documents are forgotten,
+    // though never one that is open in a tab.
+    for (size_t i = history.size(); i-- > 0 && history.size() > MaxHistory;) {
+      if (!IsOpen(history[i].path)) history.erase(history.begin() + static_cast<ptrdiff_t>(i));
+    }
+  }
+
+  // The keys of a whole section. One read instead of one per key, as
+  // [History] has several keys for each of up to MaxHistory documents.
+  std::map<std::wstring, std::wstring> ReadSection(const wchar_t* section) const {
+    std::wstring buffer(65536, L'\0');
+    DWORD count = 0;
+    while ((count = GetPrivateProfileSectionW(section, buffer.data(), static_cast<DWORD>(buffer.size()),
+             state.c_str())) == buffer.size() - 2) {
+      buffer.resize(buffer.size() * 2);
+    }
+    std::map<std::wstring, std::wstring> keys;
+    for (size_t at = 0; at < count;) {
+      const std::wstring line(buffer.c_str() + at);
+      at += line.size() + 1;
+      const auto equals = line.find(L'=');
+      if (equals != std::wstring::npos) keys[line.substr(0, equals)] = line.substr(equals + 1);
+    }
+    return keys;
+  }
+
+  // Replaces a whole section in one write, for the same reason.
+  void WriteSection(const wchar_t* section, const std::vector<std::pair<std::wstring, std::wstring>>& keys) {
+    std::wstring block;
+    for (const auto& [key, value] : keys) block += key + L"=" + value + L'\0';
+    block += L'\0';
+    WritePrivateProfileSectionW(section, block.c_str(), state.c_str());
+  }
+
+  static int ToNumber(const std::map<std::wstring, std::wstring>& keys, const std::wstring& key, int fallback) {
+    const auto found = keys.find(key);
+    if (found == keys.end()) return fallback;
+    try {
+      return std::stoi(found->second);
+    } catch (const std::exception&) {
+      return fallback;
+    }
+  }
+
+  // Folded sections are stored by slug, so they survive edits that move
+  // headings around. Slugs never contain a tab.
+  static std::wstring JoinSlugs(const std::set<std::wstring>& slugs) {
+    std::wstring joined;
+    for (const auto& slug : slugs) joined += slug + L"\t";
+    return joined;
+  }
+
+  static std::set<std::wstring> SplitSlugs(const std::wstring& joined) {
+    std::set<std::wstring> slugs;
+    std::wistringstream stream(joined);
+    std::wstring slug;
+    while (std::getline(stream, slug, L'\t')) {
+      if (!slug.empty()) slugs.insert(slug);
+    }
+    return slugs;
+  }
+
+  // Reads a document's place from its [History] keys.
+  static void ReadPlace(const std::map<std::wstring, std::wstring>& keys, const std::wstring& suffix,
+                        DocumentRecord& record) {
+    record.scroll = std::max(0, ToNumber(keys, L"Scroll" + suffix, 0));
+    record.pdfPosition.page = std::max(0, ToNumber(keys, L"Page" + suffix, 0));
+    record.pdfPosition.fraction = std::clamp(ToNumber(keys, L"PageOffset" + suffix, 0), 0, 999) / 1000.0;
+    const int zoom = ToNumber(keys, L"Zoom" + suffix, 0);
+    record.pdfZoom = zoom ? std::clamp(zoom, winmr::PdfView::MinZoom, winmr::PdfView::MaxZoom) : 0;
+    record.folded = ToNumber(keys, L"Folded" + suffix, 0) != 0;
+    const auto collapsed = keys.find(L"Collapsed" + suffix);
+    if (collapsed != keys.end()) record.collapsed = SplitSlugs(collapsed->second);
+  }
+
+  void ReadHistory() {
+    history.clear();
+    const auto keys = ReadSection(L"History");
+    const int count = std::clamp(ToNumber(keys, L"Count", 0), 0, static_cast<int>(MaxHistory));
+    for (int i = 0; i < count; ++i) {
+      const auto suffix = std::to_wstring(i);
+      const auto file = keys.find(L"File" + suffix);
+      if (file == keys.end() || file->second.empty() || FindRecord(file->second) != history.end()) continue;
+      DocumentRecord record;
+      record.path = file->second;
+      ReadPlace(keys, suffix, record);
+      record.hoverTranslate = ToNumber(keys, L"Hover" + suffix, 0) != 0;
+      history.push_back(std::move(record));
+    }
+  }
+
   void Save() {
     // A smoke test opens and resizes things on purpose; it must not leave
     // that behind as the user's session.
@@ -651,41 +801,17 @@ public:
     // The user may have deleted the file while we ran; recreate it with the
     // BOM before WritePrivateProfileString makes an ANSI one.
     CreateDefaultSettings(state);
-    const auto write = [&](const std::wstring& key, const std::wstring& value) {
-      WritePrivateProfileStringW(L"WinMR", key.c_str(), value.c_str(), state.c_str());
-    };
+    std::vector<std::pair<std::wstring, std::wstring>> session;
+    const auto write = [&](const std::wstring& key, const std::wstring& value) { session.emplace_back(key, value); };
     write(L"Count", std::to_wstring(tabs.size()));
     write(L"Active", std::to_wstring(active));
     write(L"SidebarWidth", std::to_wstring(sidebarWidth));
     write(L"TocVisible", tocVisible ? L"1" : L"0");
     write(L"Theme", colors->dark ? L"dark" : L"light");
     write(L"TextScale", std::to_wstring(textScale));
-    write(L"HoverTranslate", hoverTranslate ? L"1" : L"0");
-    for (size_t i = 0; i < tabs.size(); ++i) {
-      const auto suffix = std::to_wstring(i);
-      write(L"File" + suffix, tabs[i].path.wstring());
-      write(L"Scroll" + suffix, std::to_wstring(tabs[i].scroll.y));
-      if (tabs[i].pdf) {
-        // Page, thousandths of the way down it, and zoom (0 is fit width).
-        const auto& place = tabs[i].pdfPosition;
-        write(L"Page" + suffix, std::to_wstring(place.page));
-        write(L"PageOffset" + suffix,
-          std::to_wstring(std::clamp(static_cast<int>(place.fraction * 1000), 0, 999)));
-        write(L"Zoom" + suffix, std::to_wstring(tabs[i].pdfZoom));
-        write(L"Folded" + suffix, tabs[i].folded ? L"1" : L"0");
-      } else {
-        for (const auto* key : {L"Page", L"PageOffset", L"Zoom"}) {
-          WritePrivateProfileStringW(L"WinMR", (key + suffix).c_str(), nullptr, state.c_str());
-        }
-        if (tabs[i].epub) write(L"Folded" + suffix, tabs[i].folded ? L"1" : L"0");
-        else WritePrivateProfileStringW(L"WinMR", (L"Folded" + suffix).c_str(), nullptr, state.c_str());
-      }
-      // Folded sections are stored by slug, so they survive edits that move
-      // headings around. Slugs never contain a tab.
-      std::wstring collapsed;
-      for (const auto& slug : tabs[i].collapsed) collapsed += slug + L"\t";
-      write(L"Collapsed" + suffix, collapsed);
-    }
+    // [WinMR] lists the open tabs; where each document is, and its
+    // settings, are kept in [History] with the closed ones.
+    for (size_t i = 0; i < tabs.size(); ++i) write(L"File" + std::to_wstring(i), tabs[i].path.wstring());
     WINDOWPLACEMENT placement{sizeof(placement)};
     GetWindowPlacement(window, &placement);
     // The normal position, so a maximised window comes back to its old size
@@ -696,6 +822,28 @@ public:
     write(L"Width", std::to_wstring(rect.right - rect.left));
     write(L"Height", std::to_wstring(rect.bottom - rect.top));
     write(L"Maximized", IsZoomed(window) ? L"1" : L"0");
+    WriteSection(L"WinMR", session);
+
+    for (const auto& tab : tabs) Remember(tab, false);
+    std::vector<std::pair<std::wstring, std::wstring>> records;
+    records.emplace_back(L"Count", std::to_wstring(history.size()));
+    for (size_t i = 0; i < history.size(); ++i) {
+      const auto& record = history[i];
+      const auto suffix = std::to_wstring(i);
+      records.emplace_back(L"File" + suffix, record.path.wstring());
+      records.emplace_back(L"Scroll" + suffix, std::to_wstring(record.scroll));
+      if (winmr::pdf::IsPdfFile(record.path)) {
+        // Page, thousandths of the way down it, and zoom (0 is fit width).
+        records.emplace_back(L"Page" + suffix, std::to_wstring(record.pdfPosition.page));
+        records.emplace_back(L"PageOffset" + suffix,
+          std::to_wstring(std::clamp(static_cast<int>(record.pdfPosition.fraction * 1000), 0, 999)));
+        records.emplace_back(L"Zoom" + suffix, std::to_wstring(record.pdfZoom));
+      }
+      if (record.folded) records.emplace_back(L"Folded" + suffix, L"1");
+      if (!record.collapsed.empty()) records.emplace_back(L"Collapsed" + suffix, JoinSlugs(record.collapsed));
+      records.emplace_back(L"Hover" + suffix, record.hoverTranslate ? L"1" : L"0");
+    }
+    WriteSection(L"History", records);
   }
 
   // Files that have been moved or deleted since the last session are dropped
@@ -705,43 +853,33 @@ public:
     tocVisible = ReadNumber(L"TocVisible", 1) != 0;
     colors = ReadSetting(L"Theme") == L"light" ? &AyuLight : &AyuDark;
     textScale = shownScale = SnapScale(ReadNumber(L"TextScale", 100));
-    hoverTranslate = ReadNumber(L"HoverTranslate", 1) != 0;
     if (options.smoke) return;
+    ReadHistory();
+    const auto session = ReadSection(L"WinMR");
     // Older versions allowed 100 tabs; files beyond MaxTabs are reported.
-    const int count = std::clamp(ReadNumber(L"Count", 0), 0, 100);
-    const int savedActive = ReadNumber(L"Active", 0);
+    const int count = std::clamp(ToNumber(session, L"Count", 0), 0, 100);
+    const int savedActive = ToNumber(session, L"Active", 0);
     int restoredActive = 0;
     for (int i = 0; i < count; ++i) {
       const auto suffix = std::to_wstring(i);
       // Indices shift as missing files are dropped. If the active file is
       // itself gone, the next surviving tab takes its place.
       if (i == savedActive) restoredActive = static_cast<int>(tabs.size());
-      const auto path = ReadSetting(L"File" + suffix);
+      const auto file = session.find(L"File" + suffix);
+      if (file == session.end()) continue;
+      const std::filesystem::path path = file->second;
       std::error_code error;
       const bool exists = std::filesystem::is_regular_file(path, error);
       if (!exists) continue;
       if (tabs.size() >= MaxTabs) {
-        refused.push_back(path);
+        refused.push_back(path.wstring());
         continue;
       }
       Tab tab;
       tab.path = path;
-      tab.scroll.y = std::max(0, ReadNumber((L"Scroll" + suffix).c_str(), 0));
       tab.pdf = winmr::pdf::IsPdfFile(tab.path);
-      if (tab.pdf) {
-        tab.pdfPosition.page = std::max(0, ReadNumber((L"Page" + suffix).c_str(), 0));
-        tab.pdfPosition.fraction = std::clamp(ReadNumber((L"PageOffset" + suffix).c_str(), 0), 0, 999) / 1000.0;
-        const int zoom = ReadNumber((L"Zoom" + suffix).c_str(), 0);
-        tab.pdfZoom = zoom ? std::clamp(zoom, winmr::PdfView::MinZoom, winmr::PdfView::MaxZoom) : 0;
-        tab.folded = ReadNumber((L"Folded" + suffix).c_str(), 0) != 0;
-      }
       tab.epub = winmr::epub::IsEpubFile(tab.path);
-      if (tab.epub) tab.folded = ReadNumber((L"Folded" + suffix).c_str(), 0) != 0;
-      std::wistringstream collapsed(ReadSetting(L"Collapsed" + suffix));
-      std::wstring slug;
-      while (std::getline(collapsed, slug, L'\t')) {
-        if (!slug.empty()) tab.collapsed.insert(slug);
-      }
+      ApplyRecord(tab);
       tabs.push_back(std::move(tab));
     }
     if (!tabs.empty()) active = std::clamp(restoredActive, 0, static_cast<int>(tabs.size()) - 1);
@@ -1194,13 +1332,18 @@ public:
     const auto found = std::find_if(tabs.begin(), tabs.end(), [&](const Tab& tab) {
       return _wcsicmp(tab.path.c_str(), path.c_str()) == 0;
     });
-    if (found != tabs.end()) active = static_cast<int>(found - tabs.begin());
+    if (found != tabs.end()) {
+      active = static_cast<int>(found - tabs.begin());
+      Remember(*found);
+    }
     else if (tabs.size() >= MaxTabs) refused.push_back(path.wstring());
     else {
       Tab tab;
       tab.path = path;
       tab.pdf = winmr::pdf::IsPdfFile(path);
       tab.epub = winmr::epub::IsEpubFile(path);
+      ApplyRecord(tab);
+      Remember(tab);
       tabs.push_back(std::move(tab));
       active = static_cast<int>(tabs.size()) - 1;
     }
@@ -1250,6 +1393,7 @@ public:
     if (tabs.empty()) return;
     CaptureScroll();
     active = std::clamp(index, 0, static_cast<int>(tabs.size()) - 1);
+    Remember(tabs[static_cast<size_t>(active)]);
     LoadCurrent();
     Save();
   }
@@ -1257,6 +1401,7 @@ public:
   void CloseTab(int index) {
     if (index < 0 || index >= static_cast<int>(tabs.size())) return;
     CaptureScroll();
+    Remember(tabs[static_cast<size_t>(index)]);
     tabs.erase(tabs.begin() + index);
     jumped = {};
     if (index < active) --active;
@@ -1921,11 +2066,17 @@ public:
     if (!pinned) SetTimer(window, PopupTimer, 100, nullptr);
   }
 
+  // Translate on Hover, which each document keeps for itself.
+  bool HoverTranslate() {
+    const auto* tab = Current();
+    return tab && tab->hoverTranslate;
+  }
+
   // The reader saw the mouse move: a translation follows if it rests.
   void ReaderMouseMove(WPARAM keys, POINT point) {
     if (point.x == lastMouse.x && point.y == lastMouse.y) return;   // RichEdit repeats moves
     lastMouse = point;
-    if (!hoverTranslate || (keys & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) || !Current()) {
+    if (!HoverTranslate() || (keys & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) {
       KillTimer(window, TranslateTimer);
       return;
     }
@@ -1943,7 +2094,7 @@ public:
       SetTimer(window, TranslateTimer, 200, nullptr);   // ask again once it is read
       return;
     }
-    if (!hoverTranslate || !dictionary || GetForegroundWindow() != window || !IsWindowVisible(reader)) return;
+    if (!HoverTranslate() || !dictionary || GetForegroundWindow() != window || !IsWindowVisible(reader)) return;
     POINT cursor{};
     GetCursorPos(&cursor);
     if (WindowFromPoint(cursor) != reader) return;
@@ -2009,7 +2160,7 @@ public:
     AppendMenuW(menu, MF_STRING | (selection.cpMin < selection.cpMax ? 0 : MF_GRAYED), CopyCommand, L"&Copy\tCtrl+C");
     AppendMenuW(menu, MF_STRING, SelectAllCommand, L"Select &All\tCtrl+A");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (hoverTranslate ? MF_CHECKED : 0) | (dictionary ? 0 : MF_GRAYED),
+    AppendMenuW(menu, MF_STRING | (HoverTranslate() ? MF_CHECKED : 0) | (dictionary && Current() ? 0 : MF_GRAYED),
       HoverTranslateCommand, L"Translate on &Hover");
     SetForegroundWindow(window);
     const auto chosen = static_cast<int>(TrackPopupMenu(menu,
@@ -2020,8 +2171,11 @@ public:
       case CopyCommand: SendMessageW(reader, WM_COPY, 0, 0); break;
       case SelectAllCommand: SendMessageW(reader, EM_SETSEL, 0, -1); break;
       case HoverTranslateCommand:
-        hoverTranslate = !hoverTranslate;
-        Save();
+        if (auto* tab = Current()) {
+          tab->hoverTranslate = !tab->hoverTranslate;
+          Remember(*tab);
+          Save();
+        }
         break;
       default: break;
     }
@@ -2648,9 +2802,10 @@ public:
       L"### Help\n"
       L"F1\tThis page\n"
       L"## Settings\n"
-      L"Open tabs, reading positions, the window, the sidebar, the theme, the text size and Translate on Hover "
-      L"are kept in "
-      L"%USERPROFILE%\\.winmr\\settings.ini.\n";
+      L"Open tabs, reading positions, the window, the sidebar, the theme and the text size are kept in "
+      L"%USERPROFILE%\\.winmr\\settings.ini. Each document, even after its tab is closed, remembers where you "
+      L"were reading, its contents folding and its own Translate on Hover (off at first), for the 200 most "
+      L"recently used documents.\n";
     const wavedsp::HelpTheme theme{colors->background, colors->foreground, colors->title, colors->accent,
       colors->muted, colors->surface, colors->dark};
     wavedsp::ShowHelp(window, L"WinMR Help Topics", Markup, theme, MAKEINTRESOURCEW(IDI_WINMR));

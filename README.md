@@ -27,7 +27,8 @@ executable, so no extra DLL is needed.
   each with its main reading. Right-clicking the text offers Translate (the
   selection, or the word under the mouse, Chinese included: the longest
   dictionary word starting there), Copy, Select All and Translate on Hover,
-  which turns the hover popup off or on (`HoverTranslate` in settings.ini).
+  which turns the hover popup on or off for that document. It is off for a new
+  document and remembered per document (`[History]` in settings.ini).
   The popup never takes the focus; it closes when the mouse leaves the word,
   on a click, scroll or key, or with Esc. The dictionary is read on a worker
   thread the first time the mouse moves over the text (about half a second).
@@ -366,11 +367,20 @@ WinMR.exe [options] [file ...]
 Settings live in `%USERPROFILE%\.winmr\settings.ini` (or the `--profile`
 folder). The file is created when it is missing and rewritten whenever tabs,
 the theme, the text size (`TextScale`, in percent), the window or the sidebar
-change. A PDF tab also stores its page (`Page<n>`, `PageOffset<n>` in
-thousandths of the page) and zoom (`Zoom<n>`, 0 for fit width), and `Folded<n>` = 1 once its
-bookmarks (or an EPUB tab's contents) have been folded to the top level, so
-your own folding is kept. `HoverTranslate` = 0 turns off the translation
-popup on hover (Translate on Hover in the text's right-click menu).
+change. `[WinMR]` holds those and the open tabs (`File<n>`, `Active`).
+
+`[History]` remembers each document, open or closed, so a file opened again
+comes back where you left it. `File<n>` is its path and `Scroll<n>` its
+reading position. A PDF also stores its page (`Page<n>`, `PageOffset<n>` in
+thousandths of the page) and zoom (`Zoom<n>`, 0 for fit width).
+`Folded<n>` = 1 once a PDF's bookmarks (or an EPUB's contents) have been
+folded to the top level, so your own folding is kept, and `Collapsed<n>`
+lists the folded sidebar entries. `Hover<n>` = 1 turns on the translation
+popup on hover for that document (Translate on Hover in the text's
+right-click menu); it is off for a document opened for the first time.
+Documents are listed most recently used first: opening a file, switching to
+its tab or closing it moves it to the top. Up to 200 are kept; past that the
+least recently used is forgotten, but never one open in a tab.
 
 ## Supported files
 
