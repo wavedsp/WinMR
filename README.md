@@ -1,4 +1,4 @@
-# WinMR 1.0.0
+# WinMR
 
 WinMR — Multi-Reader for Windows — is a fast, read-only reader for Markdown,
 PDF and EPUB files, written in plain Win32 C++20. It grew out of
@@ -219,6 +219,10 @@ executable, so no extra DLL is needed.
 .\build.ps1 -NoArm64 # x64 only
 .\build.ps1 -OutputDirectory D:\apps\WinMR
 ```
+
+The version is set in one place, the three numbers in `src\version.h`. The
+About dialog, the file properties, CMake's `project(VERSION)` and the
+manifest all take it from there.
 
 `build.ps1` first runs `get-dependencies.ps1`, which unpacks MD4C, PDFio and
 zlib into the git-ignored `native\md4c`, `native\pdfio` and `native\zlib`

@@ -327,7 +327,7 @@ try {
   } 'About dialog did not open.'
   Assert (([WinMRUI]::Text([WinMRUI]::GetDlgItem($dialog, 201))) -eq 'WinMR') 'About shows the wrong product name.'
   Assert (([WinMRUI]::Text([WinMRUI]::GetDlgItem($dialog, 202))) -eq 'Multi-Reader for Windows') 'About shows the wrong description.'
-  Assert (([WinMRUI]::Text([WinMRUI]::GetDlgItem($dialog, 203))) -eq 'Version 1.0.0') 'About version is incorrect.'
+  Assert (([WinMRUI]::Text([WinMRUI]::GetDlgItem($dialog, 203))) -eq "Version $((Get-Item -LiteralPath $Executable).VersionInfo.ProductVersion)") 'About version does not match the file version.'
   Assert (![WinMRUI]::IsWindowEnabled($window)) 'About did not behave as a modal dialog.'
   Save-Screenshot $dialog (Join-Path $Artifacts 'WinMR-about.png')
   [void][WinMRUI]::SendMessage($dialog, 0x111, [IntPtr]1, [IntPtr]::Zero)

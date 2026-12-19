@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinMR VERSION 1.0.0 LANGUAGES C CXX RC)
+# The version is set only in src/version.h.
+file(STRINGS src/version.h WINMR_VERSION_LINES REGEX "^#define WINMR_VERSION_(MAJOR|MINOR|PATCH) +[0-9]+")
+string(REGEX REPLACE ".*MAJOR +([0-9]+).*MINOR +([0-9]+).*PATCH +([0-9]+).*" "\\1.\\2.\\3" WINMR_VERSION "${WINMR_VERSION_LINES}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/version.h)
+project(WinMR VERSION ${WINMR_VERSION} LANGUAGES C CXX RC)
 
 if(NOT WIN32)
   message(FATAL_ERROR "WinMR requires Windows.")
@@ -108,7 +112,8 @@ else()
   set(WINMR_LISTER_DEFAULT ON)
 endif()
 option(WINMR_LISTER "Build the Total Commander Lister plugin (WinMR.wlx64)" ${WINMR_LISTER_DEFAULT})
-add_executable(WinMR WIN32 src/main.cpp src/helpwindow.cpp src/pdfview.cpp src/translatepopup.cpp src/app.rc src/app.manifest)
+configure_file(src/app.manifest.in "${CMAKE_CURRENT_BINARY_DIR}/app.manifest" @ONLY)
+add_executable(WinMR WIN32 src/main.cpp src/helpwindow.cpp src/pdfview.cpp src/translatepopup.cpp src/app.rc "${CMAKE_CURRENT_BINARY_DIR}/app.manifest")
 target_link_libraries(WinMR PRIVATE winmr_reader winmr_pdf winmr_epub winmr_dictionary comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
 set_target_properties(WinMR PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${WINMR_OUTPUT}"
